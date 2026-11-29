@@ -4305,3 +4305,43 @@ fn test_assoc_lossy_transfer_recovers_in_round_trips_with_rack() -> Result<()> {
     );
     Ok(())
 }
+
+/// dcsctp's `max_send_buffer_size`: a write that would pass the limit fails and queues
+/// nothing; once the peer acknowledges the earlier data there is room again.
+#[test]
+fn test_assoc_send_buffer_limit() -> Result<()> {
+    let si: u16 = 1;
+    let transport = Arc::new(TransportConfig::default().with_max_send_buffer_size(10_000));
+    let mut pair = Pair::new(
+        EndpointConfig::default(),
+        ServerConfig {
+            transport: Arc::clone(&transport),
+            ..Default::default()
+        },
+    );
+    let (client_ch, server_ch) = pair.connect_with(ClientConfig { transport });
+    establish_session_pair(&mut pair, client_ch, server_ch, si)?;
+
+    let msg = Bytes::from(vec![7u8; 6000]);
+    let now = pair.time;
+    {
+        let mut s = pair.client_stream(client_ch, si)?;
+        s.set_default_payload_type(PayloadProtocolIdentifier::Binary)?;
+        assert_eq!(s.write_chunk(now, &msg)?, 6000);
+        let queued = s.buffered_amount();
+        assert!(matches!(
+            s.write_chunk(now, &msg),
+            Err(Error::ErrSendBufferFull)
+        ));
+        assert_eq!(
+            s.buffered_amount(),
+            queued,
+            "a refused write queues nothing"
+        );
+    }
+
+    pair.drive();
+    let now = pair.time;
+    pair.client_stream(client_ch, si)?.write_chunk(now, &msg)?;
+    Ok(())
+}

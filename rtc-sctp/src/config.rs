@@ -59,6 +59,9 @@ pub fn max_payload_size_for_mtu(mtu: u32) -> u32 {
 }
 pub(crate) const DEFAULT_MAX_MESSAGE_SIZE: u32 = 262144;
 
+/// Default total send buffer, as in dcsctp's `max_send_buffer_size` (2 MB).
+pub(crate) const DEFAULT_MAX_SEND_BUFFER_SIZE: u32 = 2_000_000;
+
 /// How an association shares the wire between streams.
 ///
 /// Without user message interleaving ([RFC 8260]) a message is sent in full before the next one
@@ -148,6 +151,8 @@ pub struct TransportConfig {
     /// Cap on the DATA entries (or I-DATA messages) queued per stream awaiting reassembly;
     /// zero disables the cap.
     max_reassembly_queue_entries: u32,
+    /// Cap on the user bytes queued or in flight, not yet acknowledged.
+    max_send_buffer_size: u32,
 }
 
 impl Default for TransportConfig {
@@ -169,6 +174,7 @@ impl Default for TransportConfig {
             stream_scheduler: StreamScheduler::default(),
             stream_scheduler_weights: BTreeMap::new(),
             max_reassembly_queue_entries: 0,
+            max_send_buffer_size: DEFAULT_MAX_SEND_BUFFER_SIZE,
         }
     }
 }
@@ -408,6 +414,18 @@ impl TransportConfig {
 
     pub(crate) fn stream_scheduler_weights(&self) -> &BTreeMap<u16, NonZeroU16> {
         &self.stream_scheduler_weights
+    }
+
+    /// Sets the most user data that may be queued or in flight at once; a write that would
+    /// pass it fails with `ErrSendBufferFull` and queues nothing.
+    pub fn with_max_send_buffer_size(mut self, value: u32) -> Self {
+        self.max_send_buffer_size = value;
+        self
+    }
+
+    /// The configured send buffer limit in bytes.
+    pub fn max_send_buffer_size(&self) -> u32 {
+        self.max_send_buffer_size
     }
 
     /// The configured reassembly queue cap; `0` means none.

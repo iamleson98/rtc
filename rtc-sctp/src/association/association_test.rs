@@ -428,6 +428,41 @@ fn test_assoc_create_new_stream() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn test_handle_data_invalid_stream_identifier() -> Result<()> {
+    let mut a = create_association(TransportConfig::default().with_max_num_inbound_streams(4));
+    a.set_state(AssociationState::Established);
+    a.peer_last_tsn = 9;
+
+    let data = |tsn: u32, stream_identifier: u16| ChunkPayloadData {
+        beginning_fragment: true,
+        ending_fragment: true,
+        tsn,
+        stream_identifier,
+        user_data: Bytes::from_static(b"ABC"),
+        ..Default::default()
+    };
+
+    // Stream 4 is the first one past four negotiated: ERROR(Invalid Stream Identifier) is
+    // sent, the chunk is acknowledged but nothing is delivered or created.
+    let out = a.handle_data(&data(10, 4))?;
+    assert!(!a.streams.contains_key(&4), "no stream is created");
+    assert_eq!(10, a.peer_last_tsn, "the TSN is acknowledged");
+    let error = out
+        .iter()
+        .flat_map(|p| p.chunks.iter())
+        .find_map(|c| c.as_any().downcast_ref::<ChunkError>())
+        .expect("an ERROR chunk is sent");
+    assert_eq!(1, error.error_causes.len());
+    assert_eq!(INVALID_STREAM_IDENTIFIER, error.error_causes[0].code);
+    assert_eq!(&[0, 4, 0, 0][..], &error.error_causes[0].raw[..]);
+
+    // The last valid stream still works.
+    a.handle_data(&data(11, 3))?;
+    assert!(a.streams.contains_key(&3));
+    Ok(())
+}
+
 fn handle_init_test(name: &str, initial_state: AssociationState, expect_err: bool) {
     let mut a = create_association(TransportConfig::default());
     a.set_state(initial_state);
@@ -466,8 +501,10 @@ fn handle_init_test(name: &str, initial_state: AssociationState, expect_err: boo
         "{} should match",
         name
     );
-    assert_eq!(1001, a.my_max_num_outbound_streams, "{} should match", name);
-    assert_eq!(1002, a.my_max_num_inbound_streams, "{} should match", name);
+    // RFC 9260 section 3.3.2: the peer's MIS (1002) bounds our outbound streams and its
+    // OS (1001) bounds our inbound ones.
+    assert_eq!(1002, a.my_max_num_outbound_streams, "{} should match", name);
+    assert_eq!(1001, a.my_max_num_inbound_streams, "{} should match", name);
     assert_eq!(5678, a.peer_verification_tag, "{} should match", name);
     assert_eq!(
         pkt.common_header.source_port, a.destination_port,
@@ -2251,11 +2288,11 @@ fn sctp_rto_max_caps_association_timers() {
     a.set_state(AssociationState::Established);
     a.rwnd = 65536;
     assert_eq!(a.rto_mgr.rto_max(), 2000);
-    assert_eq!(a.rto_mgr.get_rto(), 1000, "RTO.Initial before any RTT");
+    assert_eq!(a.rto_mgr.get_rto(), 500, "RTO.Initial before any RTT");
 
     // Repeated T3 backoffs double the RTO up to the configured ceiling and
     // never past it, however many timeouts pile up.
-    for expected in [2000, 2000, 2000, 2000, 2000] {
+    for expected in [1000, 2000, 2000, 2000, 2000] {
         a.rto_mgr.backoff();
         assert_eq!(expected, a.rto_mgr.get_rto());
         let now = Instant::now();
@@ -2269,7 +2306,8 @@ fn sctp_rto_max_caps_association_timers() {
     // Default: the ceiling is the RFC 60 s, reached by enough backoffs.
     let mut a = create_association(TransportConfig::default().with_enable_rack(false));
     assert_eq!(a.rto_mgr.rto_max(), 60000);
-    for _ in 0..6 {
+    // From the 500 ms initial RTO, eight doublings pass the ceiling.
+    for _ in 0..8 {
         a.rto_mgr.backoff();
     }
     assert_eq!(60000, a.rto_mgr.get_rto());
