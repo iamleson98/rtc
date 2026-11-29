@@ -4,7 +4,8 @@ use crate::association::{
 };
 use crate::chunk::chunk_header::CHUNK_HEADER_SIZE;
 use crate::chunk::{
-    Chunk, ErrorCause, ErrorCauseUnrecognizedChunkType, PROTOCOL_VIOLATION, USER_INITIATED_ABORT,
+    Chunk, ErrorCause, ErrorCauseUnrecognizedChunkType, INVALID_STREAM_IDENTIFIER,
+    PROTOCOL_VIOLATION, USER_INITIATED_ABORT,
     chunk_abort::ChunkAbort,
     chunk_cookie_ack::ChunkCookieAck,
     chunk_cookie_echo::ChunkCookieEcho,
@@ -271,6 +272,7 @@ pub struct Association {
     peer_iforward_tsn: bool,
     stream_scheduler: SchedulerKind,
     max_reassembly_queue_entries: u32,
+    max_send_buffer_size: usize,
     /// Max stream-sequence-number per *ordered* stream among abandoned chunks
     /// currently in the forward-TSN window `(cumulative_tsn_ack_point,
     /// advanced_peer_tsn_ack_point]`. Maintained incrementally as chunks are
@@ -411,6 +413,7 @@ impl Default for Association {
             peer_iforward_tsn: false,
             stream_scheduler: SchedulerKind::RoundRobin,
             max_reassembly_queue_entries: 0,
+            max_send_buffer_size: crate::config::DEFAULT_MAX_SEND_BUFFER_SIZE as usize,
             fwd_tsn_stream_map: FxHashMap::default(),
             ifwd_tsn_stream_map: FxHashMap::default(),
 
@@ -549,6 +552,7 @@ impl Association {
                 }
             },
             max_reassembly_queue_entries: config.max_reassembly_queue_entries(),
+            max_send_buffer_size: config.max_send_buffer_size() as usize,
 
             rto_mgr: RtoManager::new(config.rto_max_millis()),
             timers: TimerTable::new(config.timer_config(), config.rto_max_millis()),
@@ -1317,10 +1321,12 @@ impl Association {
         }
 
         // Should we be setting any of these permanently until we've ACKed further?
+        // RFC 9260 section 3.3.2: the peer's outbound count bounds what it may send us, and
+        // its inbound (MIS) count bounds what we may send it.
         self.my_max_num_inbound_streams =
-            std::cmp::min(i.num_inbound_streams, self.my_max_num_inbound_streams);
+            std::cmp::min(i.num_outbound_streams, self.my_max_num_inbound_streams);
         self.my_max_num_outbound_streams =
-            std::cmp::min(i.num_outbound_streams, self.my_max_num_outbound_streams);
+            std::cmp::min(i.num_inbound_streams, self.my_max_num_outbound_streams);
         self.peer_verification_tag = i.initiate_tag;
         self.source_port = p.common_header.destination_port;
         self.destination_port = p.common_header.source_port;
@@ -1418,10 +1424,12 @@ impl Association {
             return Ok(vec![]);
         }
 
+        // RFC 9260 section 3.3.2: the peer's outbound count bounds what it may send us, and
+        // its inbound (MIS) count bounds what we may send it.
         self.my_max_num_inbound_streams =
-            std::cmp::min(i.num_inbound_streams, self.my_max_num_inbound_streams);
+            std::cmp::min(i.num_outbound_streams, self.my_max_num_inbound_streams);
         self.my_max_num_outbound_streams =
-            std::cmp::min(i.num_outbound_streams, self.my_max_num_outbound_streams);
+            std::cmp::min(i.num_inbound_streams, self.my_max_num_outbound_streams);
         self.peer_verification_tag = i.initiate_tag;
 
         // RFC 9653: see the mirror note in handle_init.
@@ -1721,6 +1729,38 @@ impl Association {
         let within_tsn_offset =
             d.tsn.wrapping_sub(self.peer_last_tsn) <= max_tsn_offset(self.max_receive_buffer_size);
         let can_push = within_tsn_offset && self.payload_queue.can_push(d, self.peer_last_tsn);
+        if can_push && d.stream_identifier >= self.my_max_num_inbound_streams {
+            // RFC 9260 section 6.5: acknowledge the chunk by the normal procedure, report
+            // Invalid Stream Identifier at once and discard the data. The TSN is still
+            // recorded (without its payload) so the peer does not retransmit it forever.
+            warn!(
+                "[{}] DATA for stream {} beyond the {} negotiated inbound streams",
+                self.side, d.stream_identifier, self.my_max_num_inbound_streams
+            );
+            let mut dropped = d.clone();
+            dropped.user_data = Bytes::new();
+            self.payload_queue.push(dropped, self.peer_last_tsn);
+
+            let mut cause_value = d.stream_identifier.to_be_bytes().to_vec();
+            cause_value.extend_from_slice(&[0, 0]);
+            let report = Packet {
+                common_header: CommonHeader {
+                    verification_tag: self.peer_verification_tag,
+                    source_port: self.source_port,
+                    destination_port: self.destination_port,
+                },
+                chunks: vec![Box::new(ChunkError {
+                    error_causes: vec![ErrorCause {
+                        code: INVALID_STREAM_IDENTIFIER,
+                        raw: Bytes::from(cause_value),
+                    }],
+                })],
+            };
+            let mut out = vec![report];
+            out.extend(self.handle_peer_last_tsn_and_acknowledgement(true)?);
+            return Ok(out);
+        }
+
         let mut stream_handle_data = false;
         if can_push {
             if self.get_or_create_stream(d.stream_identifier).is_some() {
@@ -3860,6 +3900,12 @@ impl Association {
         self.pending_queue.push_message(chunks);
 
         self.awake_write_loop();
+    }
+
+    /// Whether `len` more user bytes fit the send buffer limit (dcsctp's
+    /// `max_send_buffer_size`): queued plus in-flight data counts until acknowledged.
+    pub(crate) fn send_buffer_has_room(&self, len: usize) -> bool {
+        self.buffered_amount().saturating_add(len) <= self.max_send_buffer_size
     }
 
     /// buffered_amount returns total amount (in bytes) of currently buffered user data.

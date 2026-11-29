@@ -61,6 +61,9 @@ pub struct State {
     pub(crate) server_certificate: Option<Certificate>,
     /// Server side: the peer's `signature_algorithms_cert` offer, retained as in pion.
     pub(crate) remote_cert_signature_schemes: Vec<SignatureHashAlgorithm>,
+    /// Server side: the peer's `signature_algorithms` offer; `None` when the extension was
+    /// absent (RFC 5246 section 7.4.1.4.1).
+    pub(crate) remote_signature_schemes: Option<Vec<SignatureHashAlgorithm>>,
     /// Client side: the server's CertificateRequest, for `get_client_certificate` and
     /// CertificateVerify scheme selection.
     pub(crate) remote_certificate_request: Option<crate::config::CertificateRequestInfo>,
@@ -109,6 +112,7 @@ impl State {
             client_hello_info: None,
             server_certificate: None,
             remote_cert_signature_schemes: vec![],
+            remote_signature_schemes: None,
             remote_certificate_request: None,
 
             is_client,

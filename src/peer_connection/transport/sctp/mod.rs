@@ -75,10 +75,16 @@ pub(crate) struct SctpTransport {
     pub(crate) max_message_len: usize,
 }
 
+/// The longest a data channel's retransmission timer backs off to when the application sets
+/// none: Chrome's `kMaxTimerBackoffDuration` (libwebrtc media/sctp/dcsctp_transport.cc).
+pub(crate) const WEBRTC_SCTP_RTO_MAX: std::time::Duration = std::time::Duration::from_secs(3);
+
 /// The four SCTP congestion/timer knobs a [`SettingEngine`](crate::peer_connection::configuration::setting_engine::SettingEngine)
 /// may override, forwarded verbatim into the association's
 /// [`TransportConfig`](sctp::TransportConfig). Every `None` keeps that knob's
-/// default, matching pion's "0 means default" convention.
+/// default, matching pion's "0 means default" convention, but for `rto_max`, whose default is
+/// [`WEBRTC_SCTP_RTO_MAX`].
+
 #[derive(Default, Clone, Copy, Debug)]
 pub(crate) struct SctpCongestionControls {
     /// Upper bound of the retransmission timeout.
@@ -266,9 +272,12 @@ impl SctpTransport {
         if let Some(recv_buf) = self.max_receive_buffer_size {
             sctp_transport_config = sctp_transport_config.with_max_receive_buffer_size(recv_buf);
         }
-        if let Some(rto_max) = self.congestion.rto_max {
-            sctp_transport_config = sctp_transport_config.with_rto_max(rto_max);
-        }
+        // A data channel's retransmissions back off to at most 3 s unless the application says
+        // otherwise, as Chrome's do (`kMaxTimerBackoffDuration` in libwebrtc's
+        // media/sctp/dcsctp_transport.cc): with SCTP's own 60 s RTO.Max (RFC 9260 15) a channel
+        // can stay silent for most of a minute after a network outage has ended.
+        sctp_transport_config = sctp_transport_config
+            .with_rto_max(self.congestion.rto_max.unwrap_or(WEBRTC_SCTP_RTO_MAX));
         if let Some(min_cwnd) = self.congestion.min_cwnd {
             sctp_transport_config = sctp_transport_config.with_min_cwnd(min_cwnd);
         }
@@ -386,10 +395,11 @@ mod tests {
         assert_eq!(config.cwnd_ca_step(), 8 * 1024);
 
         // Unset knobs keep the defaults everywhere (pion forwards only the
-        // ones explicitly set; leaving the rest at 0 means "default").
+        // ones explicitly set; leaving the rest at 0 means "default"), but for the RTO maximum,
+        // which is a data channel's 3 s as in Chrome.
         let transport = started_transport(SctpMaxMessageSize::default(), 0);
         let config = transport.sctp_transport_config.as_ref().unwrap();
-        assert_eq!(config.rto_max(), std::time::Duration::ZERO);
+        assert_eq!(config.rto_max(), WEBRTC_SCTP_RTO_MAX);
         assert_eq!(config.min_cwnd(), 0);
         assert_eq!(config.fast_rtx_wnd(), 0);
         assert_eq!(config.cwnd_ca_step(), 0);

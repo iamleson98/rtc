@@ -114,6 +114,10 @@ impl PartialDecode {
         let checksum_is_zero = their_checksum == 0;
         if checksum_is_zero && allow_zero_checksum {
             // RFC 9653 section 5: handshake chunks are checksummed regardless.
+            // A packet with nothing after the common header carries no chunk to vouch for it.
+            if raw.len() < PACKET_HEADER_SIZE + CHUNK_HEADER_SIZE {
+                return Err(Error::ErrParseSctpChunkNotEnoughData);
+            }
             let forces_verification = |typ: ChunkType| typ == CT_INIT || typ == CT_COOKIE_ECHO;
             let first_type = ChunkType(raw[PACKET_HEADER_SIZE]);
             if !forces_verification(first_type) {
@@ -501,6 +505,20 @@ impl Packet {
 #[cfg(test)]
 mod test {
     use super::*;
+
+    #[test]
+    fn test_lenient_zero_checksum_header_only_is_an_error() {
+        // 12 bytes, checksum field zero: must be rejected, not index past the end.
+        let raw = Bytes::from_static(&[
+            0x13, 0x88, 0x13, 0x88, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00,
+        ]);
+        assert!(PartialDecode::unmarshal_lenient(&raw).is_err());
+        let three = Bytes::from_static(&[
+            0x13, 0x88, 0x13, 0x88, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x03, 0x00,
+            0x00,
+        ]);
+        assert!(PartialDecode::unmarshal_lenient(&three).is_err());
+    }
 
     #[test]
     fn test_packet_unmarshal() -> Result<()> {

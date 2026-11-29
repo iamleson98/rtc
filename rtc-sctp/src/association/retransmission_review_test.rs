@@ -2,6 +2,9 @@ use super::*;
 
 fn recovery_window(count: u32, now: Instant) -> Result<Association> {
     let mut a = timed_test_association();
+    // The largest window here is 4 MB, past the default send buffer limit; this test is
+    // about recovery cost, not about that limit.
+    a.max_send_buffer_size = usize::MAX;
     a.my_next_tsn = 100;
     a.cumulative_tsn_ack_point = 99;
     a.advanced_peer_tsn_ack_point = 99;
@@ -302,7 +305,8 @@ fn public_rtt_reports_measurements_independently_of_backoff() {
         a.rto_mgr.backoff();
         assert_eq!(Duration::from_millis(80), a.rtt());
     }
-    assert_eq!(16_000, a.rto_mgr.get_rto());
+    // 80 ms RTT estimates 240 ms, so the 400 ms RTO.Min floor applies; four backoffs x16.
+    assert_eq!(6_400, a.rto_mgr.get_rto());
     a.rto_mgr.set_new_rtt(160);
     assert_eq!(Duration::from_millis(90), a.rtt());
 }

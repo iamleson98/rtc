@@ -756,8 +756,9 @@ impl Flight for Flight4 {
             }
 
             // Find compatible signature scheme
-            let signature_hash_algo = match select_signature_scheme(
+            let signature_hash_algo = match select_offered_signature_scheme(
                 &cfg.local_signature_schemes,
+                state.remote_signature_schemes.as_deref(),
                 &certificate.private_key,
             ) {
                 Ok(s) => s,
@@ -765,7 +766,7 @@ impl Flight for Flight4 {
                     return Err((
                         Some(Alert {
                             alert_level: AlertLevel::Fatal,
-                            alert_description: AlertDescription::InsufficientSecurity,
+                            alert_description: AlertDescription::HandshakeFailure,
                         }),
                         Some(err),
                     ));

@@ -242,6 +242,10 @@ impl Stream<'_> {
             _ => {}
         };
 
+        if !self.association.send_buffer_has_room(source.remaining()) {
+            return Err(Error::ErrSendBufferFull);
+        }
+
         let id = self.association.allocate_message_id()?;
         let (p, _) = source.pop_chunk(self.association.max_message_size() as usize);
 

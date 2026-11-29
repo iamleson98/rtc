@@ -395,6 +395,24 @@ pub(crate) fn select_signature_scheme(
     Err(Error::ErrNoAvailableSignatureSchemes)
 }
 
+/// Picks the first local scheme the key supports that the peer also offered in its
+/// `signature_algorithms` extension (RFC 5246 section 7.4.1.4.1; BoringSSL's
+/// `tls1_choose_signature_algorithm`). Without the extension the choice is the local one
+/// alone, as this crate does not implement the RFC's SHA-1 default.
+pub(crate) fn select_offered_signature_scheme(
+    sigs: &[SignatureHashAlgorithm],
+    offered: Option<&[SignatureHashAlgorithm]>,
+    private_key: &CryptoPrivateKey,
+) -> Result<SignatureHashAlgorithm> {
+    for ss in sigs {
+        if ss.is_compatible(private_key) && offered.is_none_or(|o| o.contains(ss)) {
+            return Ok(*ss);
+        }
+    }
+
+    Err(Error::ErrNoAvailableSignatureSchemes)
+}
+
 // SignatureScheme identifies a signature algorithm supported by TLS. See
 // RFC 8446, Section 4.2.3.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]

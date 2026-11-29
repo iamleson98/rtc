@@ -188,10 +188,12 @@ impl TimerTable {
     }
 }
 
-// RFC 9260 §16 recommends a one-second initial RTO.  This value is used by
-// both T1-init and T1-cookie before an RTT measurement is available.
-const RTO_INITIAL: u64 = 1000; // msec
-const RTO_MIN: u64 = 1000; // msec
+// dcsctp's defaults (`rto_initial` 500 ms, `rto_min` 400 ms in dcsctp_options.h) rather than
+// RFC 9260 §16's one second: data channels sit on a path ICE has just proven, and a lost
+// handshake packet should not cost a full second.  The initial value is used by both
+// T1-init and T1-cookie before an RTT measurement is available.
+const RTO_INITIAL: u64 = 500; // msec
+const RTO_MIN: u64 = 400; // msec
 /// The default RTO ceiling (RFC 9260 §16 recommends 60 s), used when
 /// [`crate::TransportConfig::with_rto_max`] leaves the value unset.
 pub(crate) const DEFAULT_RTO_MAX: u64 = 60000; // msec
@@ -345,8 +347,9 @@ mod tests {
     }
 
     #[test]
-    fn rto_manager_uses_rfc9260_initial_rto() {
-        assert_eq!(RTO_INITIAL, 1000);
+    fn rto_manager_uses_dcsctp_initial_rto() {
+        assert_eq!(RTO_INITIAL, 500);
+        assert_eq!(RTO_MIN, 400);
         assert_eq!(RtoManager::new(0).get_rto(), RTO_INITIAL);
     }
 
@@ -357,7 +360,10 @@ mod tests {
 
         timers.start(Timer::T1Init, now, RtoManager::new(0).get_rto());
 
-        assert_eq!(timers.next_timeout(), Some(now + Duration::from_secs(1)));
+        assert_eq!(
+            timers.next_timeout(),
+            Some(now + Duration::from_millis(500))
+        );
     }
 
     #[test]
@@ -409,9 +415,9 @@ mod tests {
         assert_eq!(DEFAULT_RTO_MAX, m.rto_max());
 
         // "RTO calculation (small RTT)": five 600 ms measurements settle
-        // toward the 1 s RTO.Min floor.
+        // toward the measured RTT; the 400 ms RTO.Min floor is not reached.
         let mut m = RtoManager::new(0);
-        for exp in [1800, 1500, 1275, 1106, 1000] {
+        for exp in [1800, 1500, 1275, 1106, 979] {
             m.set_new_rtt(600);
             assert_eq!(exp, m.get_rto());
         }

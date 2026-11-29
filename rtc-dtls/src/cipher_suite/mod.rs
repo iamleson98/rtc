@@ -414,13 +414,13 @@ pub fn cipher_suite_for_id(id: CipherSuiteId) -> Result<Box<dyn CipherSuite>> {
     }
 }
 
-// CipherSuites we support in order of preference
+// CipherSuites offered and accepted by default, in order of preference. The CBC-SHA suites
+// stay constructible for explicit configuration but are not on by default: browsers always
+// pick an AEAD suite first, and CBC adds padding-oracle surface for nothing.
 pub(crate) fn default_cipher_suites() -> Vec<Box<dyn CipherSuite>> {
     vec![
         Box::new(CipherSuiteAes128GcmSha256::new(false)),
-        Box::new(CipherSuiteAes256CbcSha::new(false)),
         Box::new(CipherSuiteAes128GcmSha256::new(true)),
-        Box::new(CipherSuiteAes256CbcSha::new(true)),
         Box::new(CipherSuiteChaCha20Poly1305Sha256::new(false)),
     ]
 }
