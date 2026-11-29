@@ -98,11 +98,14 @@ impl SrtpSsrcState {
     }
 
     /// https://tools.ietf.org/html/rfc3550#appendix-A.1
+    ///
+    /// The highest index only moves forward (RFC 3711 §3.3.1): a packet older than it, which
+    /// reordering delivers, leaves the ROC and the highest sequence number as they were.
     pub fn update_rollover_count(&mut self, sequence_number: u16, diff: i32) {
         if !self.rollover_has_processed {
             self.index |= sequence_number as u64;
             self.rollover_has_processed = true;
-        } else {
+        } else if diff > 0 {
             self.index = self.index.wrapping_add(diff as _);
         }
     }
