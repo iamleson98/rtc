@@ -87,7 +87,9 @@ GATES = {
     # 787 since upstream's fix that authenticates a repeated Finished after the handshake (cd3f08a2)
     # keeps the peer's Finished to compare with: two allocations once per connection. 811 since the
     # server verifies the client's Finished (RFC 5246 7.4.9), which rebuilds the transcript once.
-    "dtls handshake ecdsa-p256 gcm": win(max_allocs=811),
+    # 817 since the server keeps the client's signature_algorithms to sign with one it offered
+    # (RFC 5246 7.4.1.4.1).
+    "dtls handshake ecdsa-p256 gcm": win(max_allocs=817),
     "dtls app data 1200B": win(max_allocs=17),
     "ice connect, one host pair": win(max_allocs=320),
     "twcc record": win(max_allocs=0),
