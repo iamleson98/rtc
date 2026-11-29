@@ -3743,8 +3743,211 @@ fn test_selected_pair_generation_moves_with_the_selection() -> Result<()> {
         before_restart,
         "restarting the agent"
     );
-    assert!(a.get_selected_candidate_pair().is_none());
+    assert!(
+        a.get_selected_candidate_pair().is_some(),
+        "the pair in use stays the path until the restarted session selects one"
+    );
 
     a.close()?;
+    Ok(())
+}
+
+/// A lite agent is always controlled (RFC 8445 §6.1.1), so an ICE-CONTROLLED request with a
+/// tiebreaker that would make a full agent switch is answered with 487 and the role stays.
+#[test]
+fn test_lite_agent_never_switches_role_on_conflict() -> Result<()> {
+    use crate::attributes::control::AttrControlled;
+
+    let mut agent = Agent::new(
+        Instant::now(),
+        Arc::new(AgentConfig {
+            lite: true,
+            candidate_types: vec![CandidateType::Host],
+            network_types: crate::network_type::supported_network_types(),
+            ..Default::default()
+        }),
+        test_crypto_provider(),
+    )?;
+    agent.tie_breaker = 500;
+
+    let host_config = CandidateHostConfig {
+        base_config: CandidateConfig {
+            network: "udp".to_owned(),
+            address: "192.168.0.2".to_owned(),
+            port: 7777,
+            component: 1,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    agent.add_local_candidate(host_config.new_candidate_host()?)?;
+
+    let remote_addr = SocketAddr::from_str("172.17.0.3:9999")?;
+    let remote_host_config = CandidateHostConfig {
+        base_config: CandidateConfig {
+            network: "udp".to_owned(),
+            address: "172.17.0.3".to_owned(),
+            port: 9999,
+            component: 1,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    agent.add_remote_candidate(remote_host_config.new_candidate_host()?)?;
+    agent.ufrag_pwd.remote_credentials = Some(Credentials {
+        ufrag: "remote_ufrag".to_string(),
+        pwd: "remote_pwd".to_string(),
+    });
+
+    let username = agent.ufrag_pwd.local_credentials.ufrag.clone() + ":remote_ufrag";
+    let local_pwd = agent.ufrag_pwd.local_credentials.pwd.clone();
+    let mut msg = Message::new();
+    msg.build(&[
+        Box::new(BINDING_REQUEST),
+        Box::new(TransactionId::new()),
+        Box::new(Username::new(ATTR_USERNAME, username)),
+        Box::new(AttrControlled(100)),
+        Box::new(PriorityAttr(1000)),
+        Box::new(MessageIntegrity::new_short_term_integrity_with_provider(
+            local_pwd,
+            test_crypto_provider().crypto(),
+        )),
+        Box::new(FINGERPRINT),
+    ])?;
+
+    assert!(!agent.is_controlling);
+    agent.write_outs.clear();
+    let _ = agent.handle_inbound(Instant::now(), &mut msg, 0, remote_addr);
+
+    assert!(
+        !agent.is_controlling,
+        "a lite agent never becomes controlling"
+    );
+    let reply = agent
+        .write_outs
+        .pop_front()
+        .expect("a reply to the request");
+    let mut reply = Message {
+        raw: reply.message.to_vec(),
+        ..Default::default()
+    };
+    reply.decode()?;
+    assert_eq!(reply.typ.class, CLASS_ERROR_RESPONSE, "487 Role Conflict");
+
+    agent.close()?;
+    Ok(())
+}
+
+/// RFC 8445 §9 and RFC 8829 §3.5.1: media keeps flowing on the old pair while the restarted
+/// ICE checks. Only a nomination under the new credentials replaces it, wherever it comes from.
+#[test]
+fn test_restart_keeps_the_selected_path_until_a_new_pair_is_selected() -> Result<()> {
+    use crate::attributes::control::AttrControlling;
+
+    fn nominating_request(username: String, pwd: String) -> Result<Message> {
+        let mut msg = Message::new();
+        msg.build(&[
+            Box::new(BINDING_REQUEST),
+            Box::new(TransactionId::new()),
+            Box::new(Username::new(ATTR_USERNAME, username)),
+            Box::new(AttrControlling(7)),
+            Box::new(PriorityAttr(1000)),
+            Box::new(UseCandidateAttr::new()),
+            Box::new(MessageIntegrity::new_short_term_integrity_with_provider(
+                pwd,
+                test_crypto_provider().crypto(),
+            )),
+            Box::new(FINGERPRINT),
+        ])?;
+        Ok(msg)
+    }
+
+    let now = Instant::now();
+    let mut agent = Agent::new(
+        now,
+        Arc::new(AgentConfig {
+            lite: true,
+            candidate_types: vec![CandidateType::Host],
+            network_types: crate::network_type::supported_network_types(),
+            ..Default::default()
+        }),
+        test_crypto_provider(),
+    )?;
+    let host = |address: &str, port: u16| -> Result<Candidate> {
+        CandidateHostConfig {
+            base_config: CandidateConfig {
+                network: "udp".to_owned(),
+                address: address.to_owned(),
+                port,
+                component: 1,
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+        .new_candidate_host()
+    };
+    agent.add_local_candidate(host("192.168.0.2", 7777)?)?;
+    agent.add_remote_candidate(host("172.17.0.3", 9999)?)?;
+    let old_remote = SocketAddr::from_str("172.17.0.3:9999")?;
+    let new_remote = SocketAddr::from_str("172.17.0.9:4444")?;
+
+    // A connection that has completed on the old pair.
+    agent.set_remote_credentials(
+        "oldremoteufrag".to_owned(),
+        "oldremotepwdlongenough".to_owned(),
+    )?;
+    agent.add_pair(0, 0);
+    agent.set_selected_pair(Some(now), Some(0));
+    assert_eq!(agent.connection_state, ConnectionState::Connected);
+    let old_username = agent.ufrag_pwd.local_credentials.ufrag.clone() + ":oldremoteufrag";
+    let old_pwd = agent.ufrag_pwd.local_credentials.pwd.clone();
+
+    // The restart: new credentials on both sides.
+    agent.generate_restart_credentials(
+        "newlocalufrag".to_owned(),
+        "newlocalpwdlongenough22".to_owned(),
+    )?;
+    agent.apply_restart(now, true)?;
+    agent.set_remote_credentials(
+        "newremoteufrag".to_owned(),
+        "newremotepwdlongenough".to_owned(),
+    )?;
+
+    // The old path is still the route and still accepts media; no pair is selected yet.
+    assert!(agent.get_selected_pair().is_none());
+    let (_, remote) = agent.get_selected_candidate_pair().expect("the old path");
+    assert_eq!(remote.addr(), old_remote);
+    assert!(agent.record_media_on_selected_pair(now, old_remote));
+
+    // A check under the old credentials is refused and nominates nothing.
+    let mut stale = nominating_request(old_username, old_pwd)?;
+    assert!(
+        agent
+            .handle_inbound(now, &mut stale, 0, old_remote)
+            .is_err()
+    );
+    assert!(agent.get_selected_pair().is_none());
+
+    // A nominating check under the new credentials, from another address, takes over.
+    let username = agent.ufrag_pwd.local_credentials.ufrag.clone() + ":newremoteufrag";
+    let pwd = agent.ufrag_pwd.local_credentials.pwd.clone();
+    let mut fresh = nominating_request(username, pwd)?;
+    let _ = agent.handle_inbound(now, &mut fresh, 0, new_remote);
+
+    assert!(agent.get_selected_pair().is_some());
+    assert!(agent.retained_pair.is_none());
+    let (_, remote) = agent.get_selected_candidate_pair().expect("the new pair");
+    assert_eq!(remote.addr(), new_remote);
+
+    // Discarding the local candidates leaves nothing to keep.
+    agent.generate_restart_credentials(
+        "otherlocalufrag".to_owned(),
+        "otherlocalpwdlongenough".to_owned(),
+    )?;
+    agent.apply_restart(now, false)?;
+    assert!(agent.get_selected_candidate_pair().is_none());
+    assert!(!agent.record_media_on_selected_pair(now, new_remote));
+
+    agent.close()?;
     Ok(())
 }

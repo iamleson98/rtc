@@ -148,6 +148,33 @@ fn test_valid_packet_counter() -> Result<()> {
     Ok(())
 }
 
+// RFC 3711 §3.3.1: only a newer packet moves the highest index. A late packet from before a
+// rollover must not drag it back, or the next in-order packet is guessed into the wrong ROC.
+#[test]
+fn test_old_packet_does_not_move_the_highest_index() {
+    let mut s = SrtpSsrcState::default();
+    for seq in [65530u16, 0, 1] {
+        let (_, diff, _) = s.next_rollover_count(seq);
+        s.update_rollover_count(seq, diff);
+    }
+    let highest = s.index;
+    assert_eq!(highest, (1 << 16) | 1);
+
+    let (roc, diff, _) = s.next_rollover_count(65531);
+    assert_eq!(roc, 0, "the late packet belongs to the previous cycle");
+    assert!(diff < 0);
+    s.update_rollover_count(65531, diff);
+    assert_eq!(
+        s.index, highest,
+        "an older packet leaves the highest index alone"
+    );
+
+    let (roc, diff, _) = s.next_rollover_count(2);
+    assert_eq!(roc, 1, "the next in-order packet is still in the new cycle");
+    s.update_rollover_count(2, diff);
+    assert_eq!(s.index, (1 << 16) | 2);
+}
+
 #[test]
 fn test_rollover_count() -> Result<()> {
     let mut s = SrtpSsrcState::default();

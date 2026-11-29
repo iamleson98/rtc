@@ -380,6 +380,11 @@ pub(crate) fn check_next_signaling_state(
                     RTCSdpType::Pranswer if next == RTCSignalingState::HaveLocalPranswer => {
                         return Ok(next);
                     }
+                    // have-remote-offer->SetLocal(rollback)->stable
+                    // (RFC 8829 §5.7: the answerer may back out of an offer it has not answered)
+                    RTCSdpType::Rollback if next == RTCSignalingState::Stable => {
+                        return Ok(next);
+                    }
                     _ => {}
                 }
             } else if op == StateChangeOp::SetRemote
@@ -517,6 +522,14 @@ mod test {
                 RTCSignalingState::HaveLocalPranswer,
                 StateChangeOp::SetLocal,
                 RTCSdpType::Pranswer,
+                None,
+            ),
+            (
+                "have-remote-offer->SetLocal(rollback)->stable",
+                RTCSignalingState::HaveRemoteOffer,
+                RTCSignalingState::Stable,
+                StateChangeOp::SetLocal,
+                RTCSdpType::Rollback,
                 None,
             ),
             (
