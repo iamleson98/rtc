@@ -10,7 +10,6 @@ use crypto::{CbcAlgorithm, CbcCipher, HmacAlgorithm, Mac, RTCCryptoProvider, con
 use std::io::Cursor;
 use std::sync::Arc;
 
-use crate::content::*;
 use crate::crypto::{authentication_error, crypto_error};
 use crate::prf::*;
 use crate::record_layer::record_layer_header::*;
@@ -206,6 +205,7 @@ impl CryptoCbc {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::content::ContentType;
 
     fn cipher_pair() -> (CryptoCbc, CryptoCbc) {
         let provider = crypto::default_provider().unwrap();

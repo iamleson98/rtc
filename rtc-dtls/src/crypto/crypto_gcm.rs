@@ -9,7 +9,6 @@ use std::sync::Arc;
 use crypto::{AeadAlgorithm, AeadCipher, RTCCryptoProvider};
 
 use super::*;
-use crate::content::*;
 use crate::record_layer::record_layer_header::*;
 use shared::error::*;
 
@@ -144,6 +143,7 @@ impl CryptoGcm {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::content::ContentType;
     use crate::record_layer::record_layer_header::PROTOCOL_VERSION1_2;
 
     fn make_record(payload: &[u8]) -> (RecordLayerHeader, Vec<u8>) {

@@ -4,7 +4,6 @@ use std::sync::Arc;
 use crypto::{AeadAlgorithm, AeadCipher, RTCCryptoProvider};
 
 use super::*;
-use crate::content::*;
 use crate::record_layer::record_layer_header::*; // what about Aes256Gcm?
 
 const CRYPTO_CHACHA20_TAG_LENGTH: usize = 16;
