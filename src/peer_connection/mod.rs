@@ -1446,6 +1446,46 @@ impl RTCPeerConnection {
     pub fn set_remote_description(
         &mut self,
         now: Instant,
+        remote_description: RTCSessionDescription,
+    ) -> Result<()> {
+        // The signaling state moves as soon as the description is accepted, while the checks on
+        // its media sections, ICE and DTLS parameters run after. A description that fails one of
+        // them must not leave the connection in `have-remote-offer` with nothing to answer
+        // (W3C: a rejected setRemoteDescription changes nothing), so the state is put back.
+        let signaling_state = self.signaling_state;
+        let is_negotiation_ongoing = self.is_negotiation_ongoing;
+        let pending_local_description = self.pending_local_description.clone();
+        let pending_remote_description = self.pending_remote_description.clone();
+        let current_local_description = self.current_local_description.clone();
+        let current_remote_description = self.current_remote_description.clone();
+        let events_before = self.pipeline_context.event_outs.len();
+
+        let result = self.apply_remote_description(now, remote_description);
+        if result.is_err() {
+            self.signaling_state = signaling_state;
+            self.is_negotiation_ongoing = is_negotiation_ongoing;
+            self.pending_local_description = pending_local_description;
+            self.pending_remote_description = pending_remote_description;
+            self.current_local_description = current_local_description;
+            self.current_remote_description = current_remote_description;
+            // The state change that was announced never happened.
+            let mut index = 0;
+            self.pipeline_context.event_outs.retain(|event| {
+                let keep = index < events_before
+                    || !matches!(
+                        event,
+                        RTCPeerConnectionEvent::OnSignalingStateChangeEvent(_)
+                    );
+                index += 1;
+                keep
+            });
+        }
+        result
+    }
+
+    fn apply_remote_description(
+        &mut self,
+        now: Instant,
         mut remote_description: RTCSessionDescription,
     ) -> Result<()> {
         if self.peer_connection_state == RTCPeerConnectionState::Closed {
@@ -1539,7 +1579,12 @@ impl RTCPeerConnection {
                         let transceiver = if let Some(i) =
                             RTCPeerConnection::find_by_mid(mid_value, &self.rtp_transceivers)
                         {
-                            if direction == RTCRtpTransceiverDirection::Inactive {
+                            // Only a zero port rejects the section (RFC 3264 §6, RFC 8829 §5.10);
+                            // `a=inactive` just pauses it, and a zero port with `a=bundle-only`
+                            // joins the BUNDLE group instead (RFC 8843 §6).
+                            if media.media_name.port.value == 0
+                                && !media.has_attribute("bundle-only")
+                            {
                                 self.rtp_transceivers[i]
                                     .stop(&self.media_engine, &mut self.interceptor)?;
                             }
@@ -3167,6 +3212,108 @@ mod tests {
             pc.rtp_transceivers.is_empty(),
             "transceivers created by a rolled-back remote offer must be removed"
         );
+    }
+
+    /// Variants of one offer (same ICE credentials and mids) with every section's direction
+    /// replaced, so they read as renegotiations of each other.
+    fn offers_with_directions(directions: &[&str]) -> Vec<RTCSessionDescription> {
+        let base = audio_video_offer().sdp;
+        directions
+            .iter()
+            .map(|direction| {
+                RTCSessionDescription::offer(base.replace("a=recvonly", direction)).unwrap()
+            })
+            .collect()
+    }
+
+    // RFC 8829 §5.7: the answerer may back out of an offer it has not answered. The effect is the
+    // one of a remote rollback, and the connection takes a following offer.
+    #[test]
+    fn set_local_rollback_in_have_remote_offer_returns_to_stable() {
+        let mut offers = offers_with_directions(&["a=recvonly", "a=inactive", "a=sendonly"]);
+        let third = offers.pop().unwrap();
+        let second = offers.pop().unwrap();
+        let first = offers.pop().unwrap();
+
+        let mut pc = media_pc();
+        pc.set_remote_description(Instant::now(), first).unwrap();
+        let answer = pc.create_answer(None).unwrap();
+        pc.set_local_description(Instant::now(), answer).unwrap();
+        assert_eq!(pc.signaling_state, RTCSignalingState::Stable);
+
+        pc.set_remote_description(Instant::now(), second).unwrap();
+        assert_eq!(pc.signaling_state, RTCSignalingState::HaveRemoteOffer);
+
+        pc.set_local_description(Instant::now(), rollback())
+            .unwrap();
+        assert_eq!(pc.signaling_state, RTCSignalingState::Stable);
+        assert!(pc.pending_remote_description.is_none());
+        assert_eq!(pc.rtp_transceivers.len(), 2, "negotiated transceivers stay");
+
+        pc.set_remote_description(Instant::now(), third).unwrap();
+        assert_eq!(pc.signaling_state, RTCSignalingState::HaveRemoteOffer);
+    }
+
+    // A remote offer that is accepted into have-remote-offer and then fails a later check (here
+    // the missing ICE credentials) must leave the signaling state where it was, with nothing
+    // announced.
+    #[test]
+    fn a_remote_offer_that_fails_a_later_check_leaves_the_signaling_state() {
+        let broken: String = audio_video_offer()
+            .sdp
+            .split("\r\n")
+            .filter(|line| !line.starts_with("a=ice-ufrag:"))
+            .collect::<Vec<_>>()
+            .join("\r\n");
+
+        let mut pc = media_pc();
+        let result = pc.set_remote_description(
+            Instant::now(),
+            RTCSessionDescription::offer(broken).unwrap(),
+        );
+
+        assert!(result.is_err());
+        assert_eq!(pc.signaling_state, RTCSignalingState::Stable);
+        assert!(pc.pending_remote_description.is_none());
+        while let Some(event) = pc.pipeline_context.event_outs.pop_front() {
+            assert!(
+                !matches!(
+                    event,
+                    RTCPeerConnectionEvent::OnSignalingStateChangeEvent(_)
+                ),
+                "a rejected description announces no signaling state change"
+            );
+        }
+    }
+
+    // RFC 3264 §6, RFC 8829 §5.10: `a=inactive` pauses a section, only a zero port rejects it, so
+    // the next offer turning it back on lands on the same transceiver and mid.
+    #[test]
+    fn an_inactive_section_is_not_a_rejection() {
+        let mut offers = offers_with_directions(&["a=inactive", "a=sendonly"]);
+        let sendonly = offers.pop().unwrap();
+        let inactive = offers.pop().unwrap();
+
+        let mut pc = media_pc();
+        pc.set_remote_description(Instant::now(), inactive).unwrap();
+        let answer = pc.create_answer(None).unwrap();
+        pc.set_local_description(Instant::now(), answer).unwrap();
+        let mids: Vec<_> = pc
+            .rtp_transceivers
+            .iter()
+            .map(|t| t.mid().clone())
+            .collect();
+        assert_eq!(mids.len(), 2);
+        assert!(pc.rtp_transceivers.iter().all(|t| !t.stopped()));
+
+        pc.set_remote_description(Instant::now(), sendonly).unwrap();
+        assert!(pc.rtp_transceivers.iter().all(|t| !t.stopped()));
+        let after: Vec<_> = pc
+            .rtp_transceivers
+            .iter()
+            .map(|t| t.mid().clone())
+            .collect();
+        assert_eq!(mids, after, "the same transceivers carry the same mids");
     }
 
     #[test]

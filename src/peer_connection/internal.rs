@@ -650,7 +650,10 @@ impl RTCPeerConnection {
                                 sd.sdp_type,
                             );
                             if next_state.is_ok() {
+                                // Either offer being abandoned: ours, or the remote one when
+                                // the answerer backs out of it.
                                 self.pending_local_description = None;
+                                self.pending_remote_description = None;
                                 // Undo the transceiver associations/creations made by the
                                 // now-abandoned offer (RFC 9429, Section 5.7).
                                 self.rollback_transceivers()?;
