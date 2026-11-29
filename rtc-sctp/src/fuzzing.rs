@@ -367,8 +367,10 @@ fn deliver(
 /// server accepts zero checksums). After the datagrams, the clock is advanced past the
 /// retransmission and heartbeat timers and the server's queues are drained, so timer paths run
 /// on whatever state the input left behind.
-pub fn association_server_datagrams(data: &[u8]) {
-    let now = Instant::now();
+///
+/// `now` is the clock's start: the crate never reads the time itself (it is sans-I/O), so the
+/// caller passes it.
+pub fn association_server_datagrams(data: &[u8], now: Instant) {
     let server_addr = SocketAddr::new(Ipv6Addr::LOCALHOST.into(), 5000);
     let client_addr = SocketAddr::new(Ipv6Addr::LOCALHOST.into(), 5001);
     let endpoint_config = Arc::new(EndpointConfig::default());
@@ -469,7 +471,7 @@ mod tests {
             input.extend_from_slice(&(datagram.len() as u16).to_be_bytes());
             input.extend_from_slice(datagram);
         }
-        association_server_datagrams(&input);
+        association_server_datagrams(&input, Instant::now());
     }
 
     #[test]
