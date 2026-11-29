@@ -631,6 +631,7 @@ pub(crate) struct AddTransceiverSdpParams {
     ice_gathering_state: RTCIceGatheringState,
     ignore_rid_pause_for_recv: bool,
     write_ssrc_attributes_for_simulcast: bool,
+    is_answer: bool,
 }
 
 impl RTCPeerConnection {
@@ -652,6 +653,7 @@ impl RTCPeerConnection {
             ice_gathering_state,
             ignore_rid_pause_for_recv,
             write_ssrc_attributes_for_simulcast,
+            is_answer,
         ) = (
             params.should_add_candidates,
             params.mid_value,
@@ -659,6 +661,7 @@ impl RTCPeerConnection {
             params.ice_gathering_state,
             params.ignore_rid_pause_for_recv,
             params.write_ssrc_attributes_for_simulcast,
+            params.is_answer,
         );
 
         let transceiver = &mut transceivers[media_section.transceiver_index];
@@ -836,7 +839,18 @@ impl RTCPeerConnection {
             media = media.with_property_attribute(ATTR_KEY_CRYPTEX.to_owned());
         }
 
-        media = media.with_property_attribute(transceiver.direction().to_string());
+        // An answer sends only what the offer receives and receives only what it sends
+        // (RFC 8829 5.3.1, RFC 3264 6.1): an inactive offer is answered inactive.
+        let direction = if is_answer
+            && transceiver.current_remote_direction() != RTCRtpTransceiverDirection::Unspecified
+        {
+            transceiver
+                .direction()
+                .intersect(transceiver.current_remote_direction().reverse())
+        } else {
+            transceiver.direction()
+        };
+        media = media.with_property_attribute(direction.to_string());
 
         for fingerprint in dtls_fingerprints {
             media = media.with_fingerprint(
@@ -1033,6 +1047,8 @@ pub(crate) struct PopulateSdpParams {
     pub(crate) write_ssrc_attributes_for_simulcast: bool,
     /// Whether to write `a=cryptex` at the session level (RFC 9335), if any section is active RTP.
     pub(crate) cryptex_at_session_level: bool,
+    /// Whether this is an answer, whose directions answer the remote offer's.
+    pub(crate) is_answer: bool,
 }
 
 impl RTCPeerConnection {
@@ -1139,6 +1155,7 @@ impl RTCPeerConnection {
                     ice_gathering_state: params.ice_gathering_state,
                     ignore_rid_pause_for_recv: params.ignore_rid_pause_for_recv,
                     write_ssrc_attributes_for_simulcast: params.write_ssrc_attributes_for_simulcast,
+                    is_answer: params.is_answer,
                 };
                 let (d1, should_add_id) = RTCPeerConnection::add_transceiver_sdp(
                     d,

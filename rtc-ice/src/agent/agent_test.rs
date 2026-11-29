@@ -3743,7 +3743,10 @@ fn test_selected_pair_generation_moves_with_the_selection() -> Result<()> {
         before_restart,
         "restarting the agent"
     );
-    assert!(a.get_selected_candidate_pair().is_none());
+    assert!(
+        a.get_selected_candidate_pair().is_some(),
+        "the pair in use stays the path until the restarted session selects one"
+    );
 
     a.close()?;
     Ok(())
@@ -3760,7 +3763,7 @@ fn test_lite_agent_never_switches_role_on_conflict() -> Result<()> {
         Arc::new(AgentConfig {
             lite: true,
             candidate_types: vec![CandidateType::Host],
-            network_types: supported_network_types(),
+            network_types: crate::network_type::supported_network_types(),
             ..Default::default()
         }),
         test_crypto_provider(),
@@ -3865,7 +3868,7 @@ fn test_restart_keeps_the_selected_path_until_a_new_pair_is_selected() -> Result
         Arc::new(AgentConfig {
             lite: true,
             candidate_types: vec![CandidateType::Host],
-            network_types: supported_network_types(),
+            network_types: crate::network_type::supported_network_types(),
             ..Default::default()
         }),
         test_crypto_provider(),
@@ -3902,7 +3905,7 @@ fn test_restart_keeps_the_selected_path_until_a_new_pair_is_selected() -> Result
     // The restart: new credentials on both sides.
     agent.generate_restart_credentials(
         "newlocalufrag".to_owned(),
-        "newlocalpwdlongenough".to_owned(),
+        "newlocalpwdlongenough22".to_owned(),
     )?;
     agent.apply_restart(now, true)?;
     agent.set_remote_credentials(
