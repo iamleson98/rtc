@@ -583,6 +583,20 @@ impl DTLSConn {
         Ok(is_handshake)
     }
 
+    /// Holds a packet that cannot be processed yet. Nothing queued is authenticated, so the
+    /// queue is bounded and a full queue drops the packet; the peer retransmits what matters.
+    pub(crate) fn queue_encrypted_packet(&mut self, pkt: Vec<u8>) {
+        if self.incoming_encrypted_packets.len() < MAX_ENCRYPTED_PACKET_QUEUE_SIZE {
+            debug!("{}: queuing packet", srv_cli_str(self.is_client));
+            self.incoming_encrypted_packets.push_back(pkt);
+        } else {
+            debug!(
+                "{}: queue of packets is full, discarding packet",
+                srv_cli_str(self.is_client)
+            );
+        }
+    }
+
     fn handle_incoming_packet(
         &mut self,
         mut pkt: Vec<u8>,
@@ -605,6 +619,22 @@ impl DTLSConn {
             }
         };
 
+        // A ChangeCipherSpec is never protected, and DTLS 1.2 sends it at epoch 0 only, during
+        // the handshake [RFC6347 Section-4.1, RFC5246 Section-7.1]. Anything else is forged or
+        // stale, and acting on it would move the remote epoch without any key, so it is dropped
+        // before it touches the epoch or the replay window [RFC6347 Section-4.1.2.7].
+        if h.content_type == ContentType::ChangeCipherSpec
+            && (h.epoch != 0 || self.is_handshake_completed())
+        {
+            debug!(
+                "{}: discarded unexpected ChangeCipherSpec (epoch: {}, seq: {})",
+                srv_cli_str(self.is_client),
+                h.epoch,
+                h.sequence_number,
+            );
+            return (false, None, None);
+        }
+
         // Validate epoch
         let epoch = self.state.remote_epoch;
         if h.epoch > epoch {
@@ -620,18 +650,7 @@ impl DTLSConn {
             if enqueue {
                 // Nothing here is authenticated yet, so what is held is bounded; the peer
                 // retransmits what matters.
-                if self.incoming_encrypted_packets.len() < MAX_ENCRYPTED_PACKET_QUEUE_SIZE {
-                    debug!(
-                        "{}: received packet of next epoch, queuing packet",
-                        srv_cli_str(self.is_client)
-                    );
-                    self.incoming_encrypted_packets.push_back(pkt);
-                } else {
-                    debug!(
-                        "{}: queue of next-epoch packets is full, discarding packet",
-                        srv_cli_str(self.is_client)
-                    );
-                }
+                self.queue_encrypted_packet(pkt);
             }
             return (false, None, None);
         }
@@ -693,7 +712,7 @@ impl DTLSConn {
                         "{}: handshake not finished, queuing packet",
                         srv_cli_str(self.is_client)
                     );
-                    self.incoming_encrypted_packets.push_back(pkt);
+                    self.queue_encrypted_packet(pkt);
                 }
                 return (false, None, None);
             }
@@ -848,7 +867,7 @@ impl DTLSConn {
                             "{}: CipherSuite not initialized, queuing packet",
                             srv_cli_str(self.is_client)
                         );
-                        self.incoming_encrypted_packets.push_back(pkt);
+                        self.queue_encrypted_packet(pkt);
                     }
                     return (false, None, None);
                 }

@@ -483,3 +483,24 @@ fn test_fragment_buffer_empty_fragment_limit() {
         assert!(buffer.pop().is_err());
     }
 }
+
+/// A message is sent in one epoch, so a fragment of it arriving under another epoch is ignored
+/// rather than mixed into the message.
+#[test]
+fn test_fragment_buffer_fragment_from_other_epoch_ignored() {
+    let body = test_message_body(100);
+    let mut buffer = FragmentBuffer::new();
+    push_fragments(&mut buffer, &body, &[(0, 50)]);
+
+    let mut record = fragment_record(0, &body, 50, 50);
+    record[4] = 1; // epoch 1
+    assert!(buffer.push(&record).unwrap());
+    assert_eq!(buffer.size(), 50);
+    assert_eq!(buffer.total_fragment_count, 1);
+
+    let record = fragment_record(0, &body, 50, 50);
+    assert!(buffer.push(&record).unwrap());
+    let (out, epoch) = buffer.pop().unwrap();
+    assert_eq!(out, reassembled_message(&body));
+    assert_eq!(epoch, 0);
+}

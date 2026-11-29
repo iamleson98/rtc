@@ -97,11 +97,6 @@ impl CryptoChaCha20 {
     pub fn decrypt(&mut self, r: &[u8]) -> Result<Vec<u8>> {
         let mut reader = Cursor::new(r);
         let h = RecordLayerHeader::unmarshal(&mut reader)?;
-        if h.content_type == ContentType::ChangeCipherSpec {
-            // Nothing to encrypt with ChangeCipherSpec
-            return Ok(r.to_vec());
-        }
-
         let mut nonce = [0; CRYPTO_CHACHA20_NONCE_LENGTH];
         nonce.copy_from_slice(&self.remote_write_iv[..]);
 
