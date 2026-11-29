@@ -175,10 +175,11 @@ impl FragmentBuffer {
             let is_new = !self.cache.contains_key(&header.message_sequence);
             if let Some(f) = self.cache.get(&header.message_sequence)
                 && (header.handshake_type != f.handshake_type
-                    || header.length != f.handshake_length)
+                    || header.length != f.handshake_length
+                    || record_layer_header.epoch != f.epoch)
             {
-                // Disagrees with the message's earlier fragments; admitting it would break the
-                // bounds `pop` relies on.
+                // Disagrees with the message's earlier fragments (a message is sent within one
+                // epoch); admitting it would break the bounds `pop` relies on.
                 continue;
             }
 
@@ -192,7 +193,7 @@ impl FragmentBuffer {
                         handshake_type: header.handshake_type,
                         handshake_length: header.length,
                         handshake_header: None,
-                        epoch: 0,
+                        epoch: record_layer_header.epoch,
                     });
 
             // empty fragments also count because retaining them consumes memory.
@@ -208,7 +209,6 @@ impl FragmentBuffer {
                 };
             if header.fragment_offset == 0 && message_fragments.handshake_header.is_none() {
                 message_fragments.handshake_header = Some(header);
-                message_fragments.epoch = record_layer_header.epoch;
             }
 
             self.total_fragment_count = self

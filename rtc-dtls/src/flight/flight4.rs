@@ -15,6 +15,7 @@ use crate::extension::extension_use_srtp::*;
 use crate::extension::*;
 use crate::handshake::handshake_message_certificate::*;
 use crate::handshake::handshake_message_certificate_request::*;
+use crate::handshake::handshake_message_finished::HandshakeMessageFinished;
 use crate::handshake::handshake_message_server_hello::*;
 use crate::handshake::handshake_message_server_hello_done::*;
 use crate::handshake::handshake_message_server_key_exchange::*;
@@ -34,6 +35,72 @@ use std::sync::Arc;
 
 #[derive(Debug, PartialEq)]
 pub(crate) struct Flight4;
+
+/// Compares two Finished verify_data values without stopping at the first difference.
+fn verify_data_eq(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+/// The client's Finished proves it holds the master secret and saw the same handshake
+/// [RFC5246 Section-7.4.9].
+fn verify_client_finished(
+    state: &State,
+    cache: &HandshakeCache,
+    cfg: &HandshakeConfig,
+    finished: &HandshakeMessageFinished,
+) -> Result<(), (Option<Alert>, Option<Error>)> {
+    let rules = [
+        (HandshakeType::ClientHello, true),
+        (HandshakeType::ServerHello, false),
+        (HandshakeType::Certificate, false),
+        (HandshakeType::ServerKeyExchange, false),
+        (HandshakeType::CertificateRequest, false),
+        (HandshakeType::ServerHelloDone, false),
+        (HandshakeType::Certificate, true),
+        (HandshakeType::ClientKeyExchange, true),
+        (HandshakeType::CertificateVerify, true),
+    ]
+    .into_iter()
+    .map(|(typ, is_client)| HandshakeCachePullRule {
+        typ,
+        epoch: cfg.initial_epoch,
+        is_client,
+        optional: false,
+    })
+    .collect::<Vec<_>>();
+    let plain_text = cache.pull_and_merge(&rules);
+
+    if let Some(cipher_suite) = &state.cipher_suite {
+        let expected_verify_data = match prf_verify_data_client(
+            cfg.provider().crypto(),
+            &state.master_secret,
+            &plain_text,
+            cipher_suite.hash_func(),
+        ) {
+            Ok(d) => d,
+            Err(err) => {
+                return Err((
+                    Some(Alert {
+                        alert_level: AlertLevel::Fatal,
+                        alert_description: AlertDescription::InsufficientSecurity,
+                    }),
+                    Some(err),
+                ));
+            }
+        };
+
+        if !verify_data_eq(&expected_verify_data, &finished.verify_data) {
+            return Err((
+                Some(Alert {
+                    alert_level: AlertLevel::Fatal,
+                    alert_description: AlertDescription::HandshakeFailure,
+                }),
+                Some(Error::ErrVerifyDataMismatch),
+            ));
+        }
+    }
+    Ok(())
+}
 
 impl fmt::Display for Flight4 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -451,9 +518,7 @@ impl Flight for Flight4 {
 
         state.handshake_recv_sequence = seq;
 
-        if let Some(HandshakeMessage::Finished(h)) = msgs.get(&HandshakeType::Finished) {
-            h
-        } else {
+        let Some(HandshakeMessage::Finished(finished)) = msgs.get(&HandshakeType::Finished) else {
             return Err((
                 Some(Alert {
                     alert_level: AlertLevel::Fatal,
@@ -462,6 +527,8 @@ impl Flight for Flight4 {
                 None,
             ));
         };
+
+        verify_client_finished(state, cache, cfg, finished)?;
 
         // A psk suite is sent no CertificateRequest (see `generate`), so skip `client_auth`
         // rather than fail it for a certificate it was never asked for. `verify_connection`
@@ -941,5 +1008,48 @@ mod tests {
         let f = Flight4 {};
         let res = f.parse(&mut state, &cache, &cfg);
         assert!(res.is_err());
+    }
+
+    #[test]
+    fn test_flight4_rejects_wrong_client_finished() {
+        use crate::cipher_suite::cipher_suite_aes_128_gcm_sha256::CipherSuiteAes128GcmSha256;
+
+        let provider =
+            crypto::default_provider().expect("a built-in crypto provider is enabled for tests");
+        let mut state = State::new(provider.clone(), false);
+        state.master_secret = vec![7u8; 48];
+        state.cipher_suite = Some(Box::new(CipherSuiteAes128GcmSha256::new(false)));
+
+        let cache = HandshakeCache::new();
+        let cfg = HandshakeConfig::new(provider.clone());
+
+        // Nothing is cached, so the transcript is empty.
+        let expected = prf_verify_data_client(
+            provider.crypto(),
+            &state.master_secret,
+            &[],
+            CipherSuiteHash::Sha256,
+        )
+        .unwrap();
+
+        let good = HandshakeMessageFinished {
+            verify_data: expected.clone(),
+        };
+        assert!(verify_client_finished(&state, &cache, &cfg, &good).is_ok());
+
+        let mut wrong = expected;
+        wrong[0] ^= 0x01;
+        let bad = HandshakeMessageFinished { verify_data: wrong };
+        let (alert, err) = verify_client_finished(&state, &cache, &cfg, &bad).unwrap_err();
+        assert_eq!(
+            alert.map(|a| a.alert_description),
+            Some(AlertDescription::HandshakeFailure)
+        );
+        assert!(matches!(err, Some(Error::ErrVerifyDataMismatch)));
+
+        let truncated = HandshakeMessageFinished {
+            verify_data: vec![],
+        };
+        assert!(verify_client_finished(&state, &cache, &cfg, &truncated).is_err());
     }
 }

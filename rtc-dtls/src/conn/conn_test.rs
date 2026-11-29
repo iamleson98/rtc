@@ -2742,3 +2742,61 @@ fn test_next_epoch_packet_queue_is_bounded() {
         MAX_ENCRYPTED_PACKET_QUEUE_SIZE
     );
 }
+
+fn change_cipher_spec_record(epoch: u8, sequence_number: u16) -> Vec<u8> {
+    vec![
+        0x14, // content_type: ChangeCipherSpec
+        0xfe,
+        0xfd, // protocol_version: DTLS 1.2
+        0x00,
+        epoch,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        (sequence_number >> 8) as u8,
+        sequence_number as u8,
+        0x00,
+        0x01, // content_len
+        0x01,
+    ]
+}
+
+/// RFC 6347 4.1.2.1: a forged ChangeCipherSpec at epoch 1 after the handshake must not move the
+/// remote epoch or touch the replay window, or every genuine epoch-1 record would be dropped.
+#[test]
+fn test_forged_change_cipher_spec_leaves_remote_epoch_alone() {
+    let mut conn = setup_dtls_conn_server_handshake_in_progress();
+    conn.state.remote_epoch = 1;
+    conn.set_handshake_completed();
+    let windows = conn.replay_detector.len();
+
+    for i in 0..3 {
+        let _ = conn.read(&change_cipher_spec_record(1, i));
+    }
+    // A late epoch-0 ChangeCipherSpec is stale once the handshake is complete.
+    let _ = conn.read(&change_cipher_spec_record(0, 9));
+
+    assert_eq!(conn.state.remote_epoch, 1);
+    assert_eq!(conn.replay_detector.len(), windows);
+    assert!(conn.incoming_encrypted_packets.is_empty());
+    assert!(
+        conn.outgoing_packets.is_empty(),
+        "a discarded record was answered"
+    );
+}
+
+/// Before the cipher suite exists every epoch-0 ChangeCipherSpec is queued, so the queue needs
+/// the same cap as the next-epoch one.
+#[test]
+fn test_change_cipher_spec_queue_is_bounded() {
+    let mut conn = setup_dtls_conn_server_handshake_in_progress();
+    for i in 0..(MAX_ENCRYPTED_PACKET_QUEUE_SIZE * 3) {
+        let _ = conn.read(&change_cipher_spec_record(0, i as u16));
+    }
+    assert_eq!(
+        conn.incoming_encrypted_packets.len(),
+        MAX_ENCRYPTED_PACKET_QUEUE_SIZE
+    );
+    assert_eq!(conn.state.remote_epoch, 0);
+}
