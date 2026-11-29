@@ -77,3 +77,19 @@ fn test_empty_handshake_message_certificate() -> Result<()> {
 
     Ok(())
 }
+
+#[test]
+fn test_handshake_message_certificate_rejects_malformed_lists() {
+    let parse = |raw: &[u8]| HandshakeMessageCertificate::unmarshal(&mut BufReader::new(raw));
+
+    // Entry claims 16 MB - 1 but only a few bytes follow: rejected without a huge allocation.
+    assert!(parse(&[0x00, 0x00, 0x0a, 0xff, 0xff, 0xff, 1, 2, 3, 4, 5, 6]).is_err());
+    // Entry longer than what its list says remains.
+    assert!(parse(&[0x00, 0x00, 0x06, 0x00, 0x00, 0x04, 1, 2, 3, 4]).is_err());
+    // Empty entry.
+    assert!(parse(&[0x00, 0x00, 0x03, 0x00, 0x00, 0x00]).is_err());
+    // A list whose last length field is cut short.
+    assert!(parse(&[0x00, 0x00, 0x06, 0x00, 0x00, 0x01, 9, 0x00]).is_err());
+    // A well formed one still parses.
+    assert!(parse(&[0x00, 0x00, 0x05, 0x00, 0x00, 0x02, 1, 2]).is_ok());
+}

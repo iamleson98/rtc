@@ -97,6 +97,8 @@ impl Flight for Flight0 {
                 ));
             }
 
+            let mut curve_shared = true;
+            state.remote_signature_schemes = None;
             for extension in &client_hello.extensions {
                 match extension {
                     Extension::SupportedEllipticCurves(e) => {
@@ -109,11 +111,14 @@ impl Flight for Flight0 {
                                 Some(Error::ErrNoSupportedEllipticCurves),
                             ));
                         }
-                        for curve in e.elliptic_curves.iter() {
-                            if cfg.local_named_curves.contains(curve) {
-                                state.named_curve = *curve;
-                                break;
-                            }
+                        // The client's preference among the curves we also support.
+                        match e
+                            .elliptic_curves
+                            .iter()
+                            .find(|curve| cfg.local_named_curves.contains(curve))
+                        {
+                            Some(curve) => state.named_curve = *curve,
+                            None => curve_shared = false,
                         }
                     }
                     Extension::UseSrtp(e) => {
@@ -151,8 +156,24 @@ impl Flight for Flight0 {
                         // Retained for certificate-signature validation, as in pion.
                         state.remote_cert_signature_schemes = e.signature_hash_algorithms.clone();
                     }
+                    Extension::SupportedSignatureAlgorithms(e) => {
+                        state.remote_signature_schemes = Some(e.signature_hash_algorithms.clone());
+                    }
                     _ => {}
                 }
+            }
+
+            // RFC 8422 section 5.1: with nothing in common the server must not fall back to a
+            // curve of its own choosing (BoringSSL's tls1_get_shared_group). A PSK suite
+            // runs no ECDHE, so the offer is moot there.
+            if !curve_shared && state.cipher_suite.as_ref().is_some_and(|c| !c.is_psk()) {
+                return Err((
+                    Some(Alert {
+                        alert_level: AlertLevel::Fatal,
+                        alert_description: AlertDescription::HandshakeFailure,
+                    }),
+                    Some(Error::ErrNoSupportedEllipticCurves),
+                ));
             }
 
             if cfg.extended_master_secret == ExtendedMasterSecretType::Require

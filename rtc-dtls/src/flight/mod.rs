@@ -210,15 +210,22 @@ pub(crate) fn negotiate_server_certificate(
     Ok(())
 }
 
-/// Re-reads the `signature_algorithms_cert` offer from a ClientHello into the state, as pion
+/// Re-reads the `signature_algorithms` and `signature_algorithms_cert` offers from a ClientHello into the state, as pion
 /// re-negotiation does for the second hello of the cookie exchange.
 pub(crate) fn retain_remote_cert_signature_schemes(
     state: &mut State,
     client_hello: &HandshakeMessageClientHello,
 ) {
+    state.remote_signature_schemes = None;
     for extension in &client_hello.extensions {
-        if let crate::extension::Extension::SignatureAlgorithmsCert(e) = extension {
-            state.remote_cert_signature_schemes = e.signature_hash_algorithms.clone();
+        match extension {
+            crate::extension::Extension::SignatureAlgorithmsCert(e) => {
+                state.remote_cert_signature_schemes = e.signature_hash_algorithms.clone();
+            }
+            crate::extension::Extension::SupportedSignatureAlgorithms(e) => {
+                state.remote_signature_schemes = Some(e.signature_hash_algorithms.clone());
+            }
+            _ => {}
         }
     }
 }

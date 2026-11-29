@@ -454,3 +454,33 @@ fn test_select_signature_scheme13_version_aware() -> Result<()> {
 
     Ok(())
 }
+
+#[test]
+fn test_select_offered_signature_scheme() -> Result<()> {
+    let provider = crypto::default_provider().map_err(|e| Error::Crypto(e.to_string()))?;
+    let key = Certificate::generate_self_signed(vec!["localhost".to_owned()], provider.crypto())?
+        .private_key;
+    let scheme = |hash, signature| SignatureHashAlgorithm { hash, signature };
+    let p256 = scheme(HashAlgorithm::Sha256, SignatureAlgorithm::Ecdsa);
+    let rsa = scheme(HashAlgorithm::Sha256, SignatureAlgorithm::Rsa);
+    // The local list leads with a scheme the P-256 key cannot sign.
+    let local = [rsa, p256];
+
+    // No extension: the first compatible local scheme.
+    assert_eq!(p256, select_offered_signature_scheme(&local, None, &key)?);
+    // A client offering only ecdsa/sha256 gets that.
+    assert_eq!(
+        p256,
+        select_offered_signature_scheme(&local, Some(&[p256]), &key)?
+    );
+    // Offered but not usable with the key, or not offered at all: no scheme.
+    assert_eq!(
+        Err(Error::ErrNoAvailableSignatureSchemes),
+        select_offered_signature_scheme(&local, Some(&[rsa]), &key)
+    );
+    assert_eq!(
+        Err(Error::ErrNoAvailableSignatureSchemes),
+        select_offered_signature_scheme(&local, Some(&[]), &key)
+    );
+    Ok(())
+}

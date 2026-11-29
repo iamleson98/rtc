@@ -108,3 +108,60 @@ fn test_default_curves_handshake() {
     );
     assert!(out.ok());
 }
+
+/// RFC 8422 section 5.1: a client whose supported groups share none with the server's is
+/// refused with handshake_failure instead of being given the server's default curve.
+#[test]
+fn test_no_shared_curve_fails_the_handshake() {
+    let suite = vec![Tls_Ecdhe_Ecdsa_With_Aes_128_Gcm_Sha256];
+    let out = handshake(
+        builder()
+            .with_cipher_suites(suite.clone())
+            .with_elliptic_curves(vec![rtc_dtls::curve::named_curve::NamedCurve::X25519]),
+        builder()
+            .with_cipher_suites(suite)
+            .with_elliptic_curves(vec![rtc_dtls::curve::named_curve::NamedCurve::P256])
+            .with_certificates(vec![certificate()]),
+    );
+    assert!(!out.ok());
+    assert!(matches!(
+        out.server_error,
+        Some(Error::ErrNoSupportedEllipticCurves)
+    ));
+    assert_eq!(out.alerts(Dir::ServerToClient), vec![(2, 40)]);
+}
+
+/// RFC 5246 section 7.4.1.4.1: the server signs with a scheme the client offered; a client
+/// offering none of the server's gets handshake_failure.
+#[test]
+fn test_server_key_exchange_uses_offered_signature_scheme() {
+    use rtc_dtls::signature_hash_algorithm::SignatureScheme;
+    let suite = vec![Tls_Ecdhe_Ecdsa_With_Aes_128_Gcm_Sha256];
+    let server = || {
+        builder()
+            .with_cipher_suites(suite.clone())
+            .with_signature_schemes(vec![SignatureScheme::EcdsaWithP256AndSha256])
+            .with_certificates(vec![certificate()])
+    };
+
+    let out = handshake(
+        builder()
+            .with_cipher_suites(suite.clone())
+            .with_signature_schemes(vec![SignatureScheme::EcdsaWithP256AndSha256]),
+        server(),
+    );
+    assert!(out.ok(), "{:?} / {:?}", out.client_error, out.server_error);
+
+    let out = handshake(
+        builder()
+            .with_cipher_suites(suite.clone())
+            .with_signature_schemes(vec![SignatureScheme::Ed25519]),
+        server(),
+    );
+    assert!(!out.ok());
+    assert!(matches!(
+        out.server_error,
+        Some(Error::ErrNoAvailableSignatureSchemes)
+    ));
+    assert_eq!(out.alerts(Dir::ServerToClient), vec![(2, 40)]);
+}

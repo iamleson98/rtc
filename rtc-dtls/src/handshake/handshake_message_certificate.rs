@@ -64,14 +64,30 @@ impl HandshakeMessageCertificate {
     pub fn unmarshal<R: Read>(reader: &mut R) -> Result<Self> {
         let mut certificate: Vec<Vec<u8>> = vec![];
 
+        // As BoringSSL's ssl_parse_cert_chain: every claimed length is checked against what
+        // the list says remains before anything is allocated or read, and an empty entry is
+        // not a certificate.
         let payload_size = reader.read_u24::<BigEndian>()? as usize;
         let mut offset = 0;
         while offset < payload_size {
+            if payload_size - offset < HANDSHAKE_MESSAGE_CERTIFICATE_LENGTH_FIELD_SIZE {
+                return Err(Error::ErrLengthMismatch);
+            }
             let certificate_len = reader.read_u24::<BigEndian>()? as usize;
             offset += HANDSHAKE_MESSAGE_CERTIFICATE_LENGTH_FIELD_SIZE;
+            if certificate_len == 0 || certificate_len > payload_size - offset {
+                return Err(Error::ErrLengthMismatch);
+            }
 
-            let mut buf = vec![0; certificate_len];
-            reader.read_exact(&mut buf)?;
+            // `take` grows the buffer only as bytes arrive.
+            let mut buf = vec![];
+            reader
+                .by_ref()
+                .take(certificate_len as u64)
+                .read_to_end(&mut buf)?;
+            if buf.len() != certificate_len {
+                return Err(Error::ErrLengthMismatch);
+            }
             offset += certificate_len;
 
             certificate.push(buf);

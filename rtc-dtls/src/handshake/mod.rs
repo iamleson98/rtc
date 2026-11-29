@@ -306,7 +306,12 @@ impl Handshake {
                 HandshakeMessageHelloVerifyRequest::unmarshal(reader)?,
             ),
             HandshakeType::Certificate => {
-                HandshakeMessage::Certificate(HandshakeMessageCertificate::unmarshal(reader)?)
+                let certificate = HandshakeMessageCertificate::unmarshal(reader)?;
+                // Bytes after the list inside the message are not a certificate chain.
+                if certificate.size() != handshake_header.length as usize {
+                    return Err(Error::ErrLengthMismatch);
+                }
+                HandshakeMessage::Certificate(certificate)
             }
             HandshakeType::ServerKeyExchange => HandshakeMessage::ServerKeyExchange(
                 HandshakeMessageServerKeyExchange::unmarshal(reader)?,
