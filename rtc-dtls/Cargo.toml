@@ -90,6 +90,11 @@ futures.workspace = true
 #path = "examples/listen/verify/listen_verify.rs"
 #bench = false
 
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = [
+    'cfg(fuzzing)'
+] }
+
 [[bench]]
 name = "record_protection"
 harness = false

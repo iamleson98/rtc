@@ -53,7 +53,12 @@ jobs:
           host=$(rustc -vV | sed -n 's/^host: //p')
           for target in $(cargo fuzz list); do
             echo "::group::$target"
-            cargo fuzz run --target "$host" "$target" -- -max_total_time="$SECONDS_PER_TARGET" -rss_limit_mb=4096 -timeout=20
+            # Checked-in seeds (fuzz/seeds/<target>) join the cached corpus, which stays first so it
+            # is where new inputs are written.
+            mkdir -p "fuzz/corpus/$target"
+            seeds=""
+            if [ -d "fuzz/seeds/$target" ]; then seeds="fuzz/seeds/$target"; fi
+            cargo fuzz run --target "$host" "$target" "fuzz/corpus/$target" $seeds -- -max_total_time="$SECONDS_PER_TARGET" -rss_limit_mb=4096 -timeout=20
             echo "::endgroup::"
           done
       - name: Upload crashes

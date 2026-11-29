@@ -1,0 +1,10 @@
+# Draft for a later submission to google/oss-fuzz (projects/rtc/); nothing has been submitted.
+# The owner fills in primary_contact (and any auto_ccs) with the maintainers' addresses when
+# submitting, since OSS-Fuzz needs a Google-account email for bug access.
+homepage: "https://webrtc.rs"
+language: rust
+main_repo: "https://github.com/webrtc-rs/rtc"
+fuzzing_engines:
+  - libfuzzer
+sanitizers:
+  - address
