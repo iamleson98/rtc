@@ -171,6 +171,11 @@ pub struct Agent {
     /// pair is selected or dropped, a signaled candidate replaces its remote half, or the
     /// candidates are deleted. Callers cache the route against it.
     pub(crate) selected_pair_generation: u64,
+    /// The pair that was selected when an ICE restart began, kept as the path media and DTLS
+    /// use until the restarted ICE selects a pair (RFC 8445 §9, RFC 8829 §3.5.1). It is not part
+    /// of `candidate_pairs`: the restarted session has no pair, checks nothing on it and never
+    /// nominates it. Selecting a pair, failing, closing or another restart discards or replaces it.
+    pub(crate) retained_pair: Option<(Candidate, Candidate)>,
 
     // Renomination (draft-thatcher-ice-renomination)
     pub(crate) nomination_value_generator: Option<NominationValueGenerator>,
@@ -337,6 +342,7 @@ impl Agent {
             nominated_pair: None,
             selected_pair: None,
             selected_pair_generation: 0,
+            retained_pair: None,
             candidate_pairs: vec![],
 
             connection_state: ConnectionState::New,
@@ -834,7 +840,10 @@ impl Agent {
         self.set_selected_pair(Some(now), Some(pair));
     }
 
-    /// Returns the selected pair (local_candidate, remote_candidate) or none
+    /// Returns the selected pair (local_candidate, remote_candidate) or none.
+    ///
+    /// While an ICE restart is still checking, this is the pair that was selected before it:
+    /// media keeps flowing on that path until the restarted ICE selects another.
     pub fn get_selected_candidate_pair(&self) -> Option<(&Candidate, &Candidate)> {
         if let Some(pair_index) = self.get_selected_pair() {
             let candidate_pair = &self.candidate_pairs[pair_index];
@@ -843,7 +852,9 @@ impl Agent {
                 &self.remote_candidates[candidate_pair.remote_index],
             ))
         } else {
-            None
+            self.retained_pair
+                .as_ref()
+                .map(|(local, remote)| (local, remote))
         }
     }
 
@@ -932,7 +943,21 @@ impl Agent {
     /// discards the remote credentials, pending binding requests, candidate pairs and selected
     /// pair, and restarts the agent's timers. With nothing staged, the current credentials are
     /// kept and only the session is restarted.
+    ///
+    /// Media does not stop for the restart (RFC 8445 §9, RFC 8829 §3.5.1): when the local
+    /// candidates are kept, the pair in use stays the path of reads and writes until the
+    /// restarted session selects a pair, which replaces it. It takes no part in the new checks,
+    /// so a check under the old credentials cannot nominate it. The connection state still goes
+    /// to `Checking`, which bounds the wait: a restart that never completes fails like any other.
+    /// With the local candidates discarded the old sockets are gone and nothing is kept.
     pub fn apply_restart(&mut self, now: Instant, keep_local_candidates: bool) -> Result<()> {
+        let retained = if keep_local_candidates {
+            self.get_selected_candidate_pair()
+                .map(|(local, remote)| (local.clone(), remote.clone()))
+        } else {
+            None
+        };
+
         if let Some(credentials) = self.ufrag_pwd.pending_local_credentials.take() {
             self.ufrag_pwd.local_credentials = credentials;
         }
@@ -944,6 +969,7 @@ impl Agent {
 
         self.set_selected_pair(Some(now), None);
         self.delete_all_candidates(keep_local_candidates);
+        self.retained_pair = retained;
         self.start(now);
 
         // Restart is used by NewAgent. Accept/Connect should be used to move to checking
@@ -1077,6 +1103,7 @@ impl Agent {
 
             self.candidate_pairs[pair_index].nominated = true;
             self.selected_pair = Some(pair_index);
+            self.retained_pair = None;
 
             self.update_connection_state(now, ConnectionState::Connected);
 
@@ -1293,6 +1320,7 @@ impl Agent {
         // valid even when the local candidates are kept. See issue #88.
         self.candidate_pairs.clear();
         self.selected_pair = None;
+        self.retained_pair = None;
         self.selected_pair_generation += 1;
         self.nominated_pair = None;
     }
@@ -1754,7 +1782,8 @@ impl Agent {
 
     /// RFC 8445 §7.3.1.1: both agents took the same role. The one whose tiebreaker is larger
     /// (when controlling) or smaller (when controlled) keeps its role and answers 487; the other
-    /// switches.
+    /// switches. A lite agent is always controlled (§6.1.1) and never switches: it answers 487
+    /// whatever the tiebreakers say.
     fn handle_role_conflict(
         &mut self,
         now: Instant,
@@ -1771,7 +1800,8 @@ impl Agent {
             local_is_greater_or_equal
         );
 
-        if (self.is_controlling && local_is_greater_or_equal)
+        if self.lite
+            || (self.is_controlling && local_is_greater_or_equal)
             || (!self.is_controlling && !local_is_greater_or_equal)
         {
             self.send_role_conflict_error(now, m, local_index, remote_index);
@@ -1909,7 +1939,16 @@ impl Agent {
     /// (see `validate_selected_pair`).
     pub fn record_media_on_selected_pair(&mut self, now: Instant, remote_addr: SocketAddr) -> bool {
         let Some(pair_index) = self.selected_pair else {
-            return false;
+            // Restarting: the path in use is the one retained from before the restart.
+            return match &mut self.retained_pair {
+                Some((_, remote)) => {
+                    if remote.addr() == remote_addr {
+                        remote.set_last_received(now);
+                    }
+                    true
+                }
+                None => false,
+            };
         };
         let remote = &mut self.remote_candidates[self.candidate_pairs[pair_index].remote_index];
         if remote.addr() == remote_addr {

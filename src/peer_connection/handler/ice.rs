@@ -558,4 +558,43 @@ mod tests {
         assert!(write(&mut handler).is_none(), "dropped after the restart");
         assert!(matches!(handler.ctx.route, Some((_, None))));
     }
+
+    /// An ICE restart that keeps the local candidates leaves the old path routing writes and
+    /// accepting media until the restarted ICE selects a pair; the test util cannot select one
+    /// after a restart, so this covers the part before it.
+    #[test]
+    fn a_restart_keeps_the_old_route_for_writes_and_reads() {
+        let mut ctx = context();
+        let mut stats = RTCStatsAccumulator::new();
+        let local: std::net::SocketAddr = "192.168.0.2:777".parse().unwrap();
+        let a: std::net::SocketAddr = "172.17.0.3:999".parse().unwrap();
+        let agent = &mut ctx.ice_transport.agent;
+        agent.add_local_candidate(host("192.168.0.2", 777)).unwrap();
+        agent.add_remote_candidate(host("172.17.0.3", 999)).unwrap();
+        agent.select_pair_for_test(Instant::now(), local, a);
+        let mut handler = IceHandler {
+            ctx: &mut ctx,
+            stats: &mut stats,
+        };
+
+        handler
+            .ctx
+            .ice_transport
+            .agent
+            .apply_restart(Instant::now(), true)
+            .expect("restart");
+
+        let sent = write(&mut handler).expect("still routed on the old pair");
+        assert_eq!(
+            (sent.transport.local_addr, sent.transport.peer_addr),
+            (local, a)
+        );
+        assert!(
+            handler
+                .ctx
+                .ice_transport
+                .agent
+                .record_media_on_selected_pair(Instant::now(), a)
+        );
+    }
 }
