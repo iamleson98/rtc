@@ -75,14 +75,15 @@ pub(crate) struct SctpTransport {
     pub(crate) max_message_len: usize,
 }
 
-/// The four SCTP congestion/timer knobs a [`SettingEngine`](crate::peer_connection::configuration::setting_engine::SettingEngine)
-/// may override, forwarded verbatim into the association's
-/// [`TransportConfig`](sctp::TransportConfig). Every `None` keeps that knob's
-/// default, matching pion's "0 means default" convention.
-
 /// The longest a data channel's retransmission timer backs off to when the application sets
 /// none: Chrome's `kMaxTimerBackoffDuration` (libwebrtc media/sctp/dcsctp_transport.cc).
 pub(crate) const WEBRTC_SCTP_RTO_MAX: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// The four SCTP congestion/timer knobs a [`SettingEngine`](crate::peer_connection::configuration::setting_engine::SettingEngine)
+/// may override, forwarded verbatim into the association's
+/// [`TransportConfig`](sctp::TransportConfig). Every `None` keeps that knob's
+/// default, matching pion's "0 means default" convention, but for `rto_max`, whose default is
+/// [`WEBRTC_SCTP_RTO_MAX`].
 
 #[derive(Default, Clone, Copy, Debug)]
 pub(crate) struct SctpCongestionControls {
