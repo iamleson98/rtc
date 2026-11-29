@@ -107,6 +107,13 @@ pub mod signature_hash_algorithm;
 /// The negotiated connection state: keys, sequence numbers and peer identity.
 pub mod state;
 
+/// Entry points for fuzz targets.
+///
+/// Reach internals that are not part of the public API. Gated behind `cfg(fuzzing)`, which
+/// cargo-fuzz sets; not part of the supported API and not subject to its stability guarantees.
+#[cfg(fuzzing)]
+pub mod fuzzing;
+
 use cipher_suite::*;
 use extension::extension_use_srtp::SrtpProtectionProfile;
 

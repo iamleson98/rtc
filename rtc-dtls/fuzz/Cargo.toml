@@ -10,9 +10,15 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 rand = "0.10.0"
+bytes = "1"
 
 [dependencies.rtc-dtls]
 path = ".."
+
+[dependencies.shared]
+path = "../../rtc-shared"
+package = "rtc-shared"
+default-features = false
 
 [dependencies.rtc-crypto]
 path = "../../rtc-crypto"
@@ -220,6 +226,20 @@ bench = false
 [[bin]]
 name = "state_unmarshal_binary"
 path = "fuzz_targets/state_unmarshal_binary.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fragment_buffer_push_pop"
+path = "fuzz_targets/fragment_buffer_push_pop.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "endpoint_server_read"
+path = "fuzz_targets/endpoint_server_read.rs"
 test = false
 doc = false
 bench = false

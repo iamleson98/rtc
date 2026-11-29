@@ -239,3 +239,17 @@ path = "fuzz_targets/param_param_unknown_unmarshal.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "association_server_datagrams"
+path = "fuzz_targets/association_server_datagrams.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "packet_marshal_roundtrip"
+path = "fuzz_targets/packet_marshal_roundtrip.rs"
+test = false
+doc = false
+bench = false
