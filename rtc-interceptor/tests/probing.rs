@@ -143,6 +143,11 @@ fn probe_alone(bits_per_second: f64) -> (Vec<(Instant, usize)>, Vec<(Instant, us
     let mut pacer = PacerBuilder::new()
         .with_padding_source(Padding::new())
         .build();
+    // Padding goes where the traffic goes, so something has to have been written first.
+    pacer
+        .handle_write(rtp(epoch, MEDIA_SSRC, 0, MEDIA_BYTES))
+        .expect("write");
+    pacer.poll_write().expect("the media leaves at once");
     pacer
         .handle_read(request(epoch, 1, bits_per_second))
         .expect("read");
@@ -234,6 +239,10 @@ fn audio_is_not_held_behind_a_probe() {
         .with_padding_source(Padding::new())
         .build();
     pacer.bind_local_stream(&stream(AUDIO_SSRC, "audio/opus", 111));
+    pacer
+        .handle_write(rtp(epoch, AUDIO_SSRC, 6, 100))
+        .expect("write");
+    pacer.poll_write().expect("the first audio leaves");
     pacer
         .handle_read(request(epoch, 1, 5_000_000.0))
         .expect("read");

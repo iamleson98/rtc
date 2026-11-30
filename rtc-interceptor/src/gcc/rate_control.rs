@@ -129,9 +129,9 @@ impl RateController {
 
     /// Fold in a usage signal and the rate the far end has acknowledged.
     ///
-    /// `throughput` is `None` when too little has been acknowledged to say. The controller then
-    /// holds on overuse, because a backoff is computed from that rate, and climbs against the last
-    /// rate it knew otherwise.
+    /// `throughput` is `None` when too little has been acknowledged to say. A backoff is computed
+    /// from that rate, so on overuse the controller instead halves the target, and no more often
+    /// than the round trip allows; otherwise it climbs against the last rate it knew.
     pub fn update(&mut self, now: Instant, usage: Usage, throughput: Option<f64>) -> f64 {
         if let Some(rate) = throughput {
             self.latest_throughput = rate;
@@ -142,7 +142,16 @@ impl RateController {
             // delivering less than half of what the target assumed.
             match throughput {
                 Some(rate) if self.time_to_reduce_further(now, rate) => {}
-                _ => return self.target,
+                Some(_) => return self.target,
+                None => {
+                    // Overusing before anything has been acknowledged: there is no rate to back off
+                    // from, and waiting for one would leave the queue growing. Halve the target
+                    // instead, as often as each halving can be seen to take effect.
+                    if self.interval_passed(now) {
+                        self.set_estimate(self.target / 2.0, now);
+                    }
+                    return self.target;
+                }
             }
         }
 
@@ -205,13 +214,16 @@ impl RateController {
 
     /// Whether enough time has passed since the last change to back off again.
     fn time_to_reduce_further(&self, now: Instant, throughput: f64) -> bool {
+        self.interval_passed(now) || throughput < 0.5 * self.target
+    }
+
+    /// Whether a round trip (between 10 and 200 ms) has passed since the last change.
+    fn interval_passed(&self, now: Instant) -> bool {
         let interval = self
             .rtt
             .clamp(Duration::from_millis(10), Duration::from_millis(200));
-        let waited = self
-            .last_change
-            .is_none_or(|last| now.saturating_duration_since(last) >= interval);
-        waited || throughput < 0.5 * self.target
+        self.last_change
+            .is_none_or(|last| now.saturating_duration_since(last) >= interval)
     }
 
     fn elapsed_since_change(&self, now: Instant) -> Option<f64> {
@@ -570,17 +582,27 @@ mod tests {
         );
     }
 
-    /// Without an acknowledged rate the controller holds on overuse. Guessing here is how an
-    /// estimate collapses on a feedback gap.
+    /// Without an acknowledged rate there is nothing to back off from, so overuse halves the target
+    /// instead — once a round trip, so each halving has time to show.
     #[test]
-    fn it_holds_when_the_acknowledged_rate_is_unknown() {
+    fn overuse_without_an_acknowledged_rate_halves_the_estimate_once_a_round_trip() {
         let epoch = Instant::now();
         let mut controller = controller();
-        let before = controller.target();
+        controller.set_estimate(4_000_000.0, epoch);
 
-        let target = controller.update(epoch, Usage::Over, None);
+        // Too soon after the probe set the estimate: the round trip is 200 ms until measured.
+        let at = epoch + Duration::from_millis(50);
+        assert_eq!(4_000_000.0, controller.update(at, Usage::Over, None));
 
-        assert_eq!(before, target, "no rate to back off from means no change");
+        let at = epoch + Duration::from_millis(200);
+        assert_eq!(2_000_000.0, controller.update(at, Usage::Over, None));
+
+        let at = at + Duration::from_millis(100);
+        assert_eq!(2_000_000.0, controller.update(at, Usage::Over, None));
+
+        controller.set_rtt(Duration::from_millis(20));
+        let at = at + Duration::from_millis(20);
+        assert_eq!(1_000_000.0, controller.update(at, Usage::Over, None));
     }
 
     /// One clamp, from configuration (D3). Upstream clamps twice with two different hard-coded

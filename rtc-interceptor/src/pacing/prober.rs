@@ -62,8 +62,12 @@ impl BitrateProber {
         }
     }
 
-    /// Start a cluster, due at once if none is running.
+    /// Start a cluster, due at once if none is running. A request whose rate is not a positive,
+    /// finite number cannot be scheduled and is ignored.
     pub(crate) fn create_cluster(&mut self, now: Instant, request: ProbeRequest) {
+        if !request.bits_per_second.is_finite() || request.bits_per_second <= 0.0 {
+            return;
+        }
         while self.clusters.front().is_some_and(|cluster| {
             now.saturating_duration_since(cluster.created_at) > CLUSTER_TIMEOUT
         }) {
@@ -141,7 +145,12 @@ impl BitrateProber {
         // Due when what has been sent would have taken that long at the cluster's rate, measured
         // from the start so the rate holds over the whole cluster however the packets were spaced.
         let schedule = cluster.sent_bytes as f64 * 8.0 / cluster.bits_per_second;
-        self.next_probe_time = Some(started_at + Duration::from_secs_f64(schedule));
+        self.next_probe_time = Some(
+            Duration::try_from_secs_f64(schedule)
+                .ok()
+                .and_then(|schedule| started_at.checked_add(schedule))
+                .unwrap_or(started_at),
+        );
 
         if cluster.sent_bytes >= cluster.info.min_bytes
             && cluster.sent_packets >= cluster.info.min_packets
@@ -265,6 +274,18 @@ mod tests {
             .current_cluster(start + Duration::from_millis(13))
             .expect("the next cluster takes over");
         assert_eq!(2, info.cluster_id);
+    }
+
+    /// A rate that is zero, negative or not a number cannot be scheduled: the request is ignored.
+    #[test]
+    fn a_request_with_no_usable_rate_is_ignored() {
+        let start = Instant::now();
+        let mut prober = BitrateProber::new();
+        for rate in [0.0, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            prober.create_cluster(start, request(1, rate));
+            assert_eq!(None, prober.next_probe_time(), "{rate}");
+            assert!(prober.current_cluster(start).is_none(), "{rate}");
+        }
     }
 
     /// A cluster that nothing was found to fill is dropped rather than waited on.

@@ -20,6 +20,29 @@ pub const DEFAULT_MIN_BITRATE: f64 = 100_000.0;
 /// Ceiling.
 pub const DEFAULT_MAX_BITRATE: f64 = 100_000_000.0;
 
+/// How much of the acknowledged rate a probe's result may not fall below.
+const PROBE_THROUGHPUT_FRACTION: f64 = 0.85;
+
+/// The round trip a set of reports shows: the least, over the packets acknowledged, of how long
+/// ago each left less how long before the newest arrival it arrived.
+///
+/// The second term takes out the time the receiver held the report, which is not the path's.
+fn round_trip(now: Instant, reports: &[PacketReport]) -> Option<Duration> {
+    let arrivals = || {
+        reports
+            .iter()
+            .filter(|report| report.arrived)
+            .filter_map(|report| Some((report.departure, report.arrival?)))
+    };
+    let newest = arrivals().map(|(_, arrival)| arrival).max()?;
+    arrivals()
+        .map(|(departure, arrival)| {
+            now.saturating_duration_since(departure)
+                .saturating_sub(newest - arrival)
+        })
+        .min()
+}
+
 /// Google Congestion Control.
 ///
 /// # The two halves
@@ -179,24 +202,19 @@ impl BandwidthEstimator for Gcc {
 
         // Delay: group, filter, detect, control.
         let mut usage = self.detector.usage();
-        let mut newest_departure = None;
         for report in reports {
             if report.arrived {
                 if let Some(arrival) = report.arrival {
                     self.acked.update(arrival, report.size);
                 }
                 self.probe_estimator.on_report(report);
-                newest_departure = Some(report.departure);
             }
             if let Some(trend) = self.slope.accumulate(report) {
                 usage = self.detector.update(trend.at, trend.estimate_ms);
             }
         }
 
-        // The newest packet acknowledged is the one with the least feedback delay in its age, so
-        // its age is the closest a report gets to a round trip.
-        if let Some(departure) = newest_departure {
-            let rtt = now.saturating_duration_since(departure);
+        if let Some(rtt) = round_trip(now, reports) {
             self.rtt = Some(rtt);
             self.delay_control.set_rtt(rtt);
         }
@@ -205,7 +223,20 @@ impl BandwidthEstimator for Gcc {
         // unless the queue is growing, when the path is plainly carrying less than was sent. The
         // loss half is moved with it, or it would hold the estimate to what the last second's
         // lowest target allows.
-        let delay_target = match self.probe_estimator.take_estimate() {
+        //
+        // A probe that came in low is not allowed to pull the estimate below what the path is
+        // plainly delivering: at least the lesser of the estimate it replaces and 85% of the
+        // acknowledged rate.
+        let probe = self.probe_estimator.take_estimate().map(|probe| {
+            self.acked.bitrate().map_or(probe, |acked| {
+                let floor = self
+                    .delay_control
+                    .target()
+                    .min(acked * PROBE_THROUGHPUT_FRACTION);
+                probe.max(floor)
+            })
+        });
+        let delay_target = match probe {
             Some(probe) if usage != Usage::Over => {
                 self.delay_control.set_estimate(probe, now);
                 self.loss_control.set_send_bitrate(probe);
@@ -438,6 +469,104 @@ mod tests {
         );
         assert!((gcc.delay_based_bitrate() - 8_000_000.0).abs() < 1.0);
         assert!((gcc.loss_based_bitrate() - 8_000_000.0).abs() < 1.0);
+    }
+
+    /// A steady 4 Mb/s over `milliseconds`, a packet of 1 000 bytes every 2 ms, each taking 30 ms.
+    fn steady(epoch: Instant, from_ms: u64, milliseconds: u64) -> Vec<PacketReport> {
+        (0..milliseconds / 2)
+            .map(|index| {
+                let sent = from_ms + index * 2;
+                let mut packet = report(
+                    1_000 + sent,
+                    epoch + Duration::from_millis(sent),
+                    Some(sent + 30),
+                );
+                packet.size = 1_000;
+                packet
+            })
+            .collect()
+    }
+
+    /// A probe that came in far below what the path is plainly delivering is not taken at face
+    /// value: it may not pull the estimate under 85 % of what is being acknowledged.
+    #[test]
+    fn a_low_probe_does_not_pull_the_estimate_below_the_acknowledged_rate() {
+        let epoch = Instant::now();
+        let mut gcc = Gcc::default();
+
+        // A good probe sets the estimate high, and a second of 4 Mb/s is acknowledged.
+        gcc.on_reports(epoch + Duration::from_millis(100), &cluster(epoch, 1, 50));
+        for second in 0..2u64 {
+            for batch in 0..10u64 {
+                let from = second * 1_000 + batch * 100;
+                gcc.on_reports(
+                    epoch + Duration::from_millis(from + 130),
+                    &steady(epoch, from, 100),
+                );
+            }
+        }
+        let acked = gcc
+            .stats()
+            .acknowledged_bitrate
+            .expect("a rate is acknowledged");
+        assert!(acked > 3_500_000.0, "{acked}");
+
+        // Ten packets of 1 000 bytes, 8 ms apart: 1 Mb/s.
+        let slow: Vec<PacketReport> = (0..10u64)
+            .map(|index| {
+                let mut packet = report(
+                    5_000 + index,
+                    epoch + Duration::from_millis(2_000 + index * 8),
+                    Some(2_030 + index * 8),
+                );
+                packet.size = 1_000;
+                packet.probe = Some(crate::ProbeInfo {
+                    cluster_id: 2,
+                    min_packets: 10,
+                    min_bytes: 10_000,
+                });
+                packet
+            })
+            .collect();
+        gcc.on_reports(epoch + Duration::from_millis(2_130), &slow);
+
+        let floor = 0.85
+            * gcc
+                .stats()
+                .acknowledged_bitrate
+                .expect("still acknowledged");
+        assert!(
+            gcc.delay_based_bitrate() >= floor,
+            "{} under {floor}",
+            gcc.delay_based_bitrate()
+        );
+    }
+
+    /// The round trip is not charged the time the receiver held the report: a queue that grew
+    /// across the report adds to the newest packet's age, but not to the least.
+    #[test]
+    fn the_round_trip_is_not_inflated_by_the_feedback_interval() {
+        let epoch = Instant::now();
+        let mut gcc = Gcc::default();
+
+        // Ten packets 10 ms apart whose delay grows from 20 ms by 5 ms each; the report leaves the
+        // receiver as the last arrives, and takes 20 ms to come back.
+        let reports: Vec<PacketReport> = (0..10u64)
+            .map(|index| {
+                report(
+                    index,
+                    epoch + Duration::from_millis(index * 10),
+                    Some(index * 10 + 20 + index * 5),
+                )
+            })
+            .collect();
+        gcc.on_reports(epoch + Duration::from_millis(175), &reports);
+
+        assert_eq!(
+            Some(Duration::from_millis(40)),
+            gcc.stats().round_trip_time,
+            "20 ms there, 20 ms back"
+        );
     }
 
     /// Packets that were not part of a cluster, or arrived late as a cluster, move nothing.
