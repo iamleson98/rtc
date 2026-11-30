@@ -1,10 +1,13 @@
 //! Smooths outgoing packets to a target rate.
 
 use super::pacer::Pacer as LeakyBucket;
+use super::prober::BitrateProber;
 use crate::Interceptor;
+use crate::PaddingSource;
 use crate::StreamInfo;
-use crate::{Attribute, Packet, TaggedPacket};
+use crate::{Attribute, AttributedPacket, Packet, TaggedPacket};
 use sansio::Protocol;
+use shared::TransportContext;
 use shared::error::Error;
 use shared::hash::FastSet;
 use shared::marshal::MarshalSize;
@@ -90,6 +93,7 @@ pub struct PacerBuilder {
     queue_limit: usize,
     mode: PaceMode,
     burst_window: Option<Duration>,
+    padding: Option<Box<dyn PaddingSource>>,
 }
 
 impl Default for PacerBuilder {
@@ -100,6 +104,7 @@ impl Default for PacerBuilder {
             queue_limit: DEFAULT_QUEUE_LIMIT,
             mode: PaceMode::FollowTarget,
             burst_window: None,
+            padding: None,
         }
     }
 }
@@ -173,6 +178,18 @@ impl PacerBuilder {
         self
     }
 
+    /// Where probe packets come from when the media does not fill them.
+    ///
+    /// Congestion control asks for probes: short bursts above the current estimate, to find out
+    /// whether the path carries more. A sender that offers little cannot supply them from its own
+    /// media, so without a source the pacer does not probe, and sends nothing but what the
+    /// application wrote. With one, a probe takes queued media first and asks the source for the
+    /// rest of each slot. Audio is never held for a probe.
+    pub fn with_padding_source(mut self, source: impl PaddingSource + 'static) -> Self {
+        self.padding = Some(Box::new(source));
+        self
+    }
+
     /// Build the interceptor.
     pub fn build(self) -> PacerInterceptor {
         let (bitrate, window) = match self.mode {
@@ -189,7 +206,7 @@ impl PacerBuilder {
         if let Some(burst_bits) = self.burst_bits {
             bucket = bucket.with_burst_bits(burst_bits);
         }
-        PacerInterceptor::new(bucket, self.queue_limit, self.mode)
+        PacerInterceptor::new(bucket, self.queue_limit, self.mode, self.padding)
     }
 }
 
@@ -205,6 +222,15 @@ impl PacerBuilder {
 /// Retransmissions, FEC repair packets and generated RTCP are all produced further out and reach
 /// the pacer on the belt, so they are metered along with everything else. Under the nested chain
 /// they bypassed it entirely.
+///
+/// # Probing
+///
+/// With a [`PaddingSource`] the pacer sends probe clusters when congestion control asks for them
+/// (an [`Attribute::ProbeRequested`] on a packet passing inbound): packets spaced so that a burst
+/// goes out at the requested rate, five at least and over 15 ms at least. Each slot takes queued
+/// media first, outside the budget, and the source supplies the rest; every packet carries the
+/// cluster it belongs to as [`Attribute::Probe`], which congestion control reads. Without a source
+/// a request is ignored and nothing is sent but what the application wrote.
 ///
 /// # What is not paced
 ///
@@ -235,6 +261,15 @@ pub struct PacerInterceptor {
     audio_ssrcs: FastSet<u32>,
     /// Packets refused because the queue was full.
     dropped: u64,
+    /// Where probe packets come from when the media does not fill them. Without it no probe is
+    /// sent.
+    padding: Option<Box<dyn PaddingSource>>,
+    prober: BitrateProber,
+    /// Where the last packet written was headed, which padding is sent to as well. Taken from every
+    /// write, audio and RTCP included: a stream that starts with audio has a destination before it
+    /// has paced media. `None` until the first write, and while it is, there is nowhere to send
+    /// padding.
+    transport: Option<TransportContext>,
     /// Packets the budget has released, waiting to join the belt.
     released: VecDeque<TaggedPacket>,
     /// Inbound packets ready for the next interceptor.
@@ -245,8 +280,16 @@ pub struct PacerInterceptor {
 }
 
 impl PacerInterceptor {
-    fn new(pacer: LeakyBucket, queue_limit: usize, mode: PaceMode) -> Self {
+    fn new(
+        pacer: LeakyBucket,
+        queue_limit: usize,
+        mode: PaceMode,
+        padding: Option<Box<dyn PaddingSource>>,
+    ) -> Self {
         Self {
+            padding,
+            prober: BitrateProber::new(),
+            transport: None,
             mode,
             sent: SendRate::default(),
             audio_ssrcs: FastSet::default(),
@@ -305,6 +348,52 @@ impl PacerInterceptor {
         let head = self.queue.front()?;
         self.pacer.releasable_at(Self::bits_of(head))
     }
+
+    /// Send the probe packets that are due.
+    ///
+    /// Each slot is one packet at the cluster's rate: the head of the media queue if there is one,
+    /// outside the budget — the probe is about to be measured at its rate, and a packet held back
+    /// for the budget would spoil that — and for what remains of the slot, whatever the padding
+    /// source supplies. A slot nothing fills ends its cluster — which is also what a probe asked
+    /// for before anything was written comes to, as padding has no destination yet.
+    fn send_probes(&mut self, now: Instant) {
+        while let Some(info) = self.prober.current_cluster(now) {
+            let slot = self.prober.recommended_probe_bytes();
+            let mut sent = 0;
+
+            if let Some(mut packet) = self.queue.pop_front() {
+                let bits = Self::bits_of(&packet);
+                self.pacer.consume(bits);
+                self.sent.record(now, bits);
+                packet.now = now;
+                packet.message.add(Attribute::Probe(info));
+                sent += (bits / 8.0) as usize;
+                self.prober.probe_sent(now, (bits / 8.0) as usize);
+                self.released.push_back(packet);
+            }
+
+            if sent < slot
+                && let Some(transport) = self.transport
+                && let Some(source) = self.padding.as_mut()
+                && let Some(rtp) = source.padding(slot - sent, now)
+            {
+                let bytes = shared::marshal::MarshalSize::marshal_size(&rtp);
+                sent += bytes;
+                self.prober.probe_sent(now, bytes);
+                self.released.push_back(TaggedPacket {
+                    now,
+                    transport,
+                    message: AttributedPacket::new(Packet::Rtp(rtp))
+                        .with(Attribute::Padding)
+                        .with(Attribute::Probe(info)),
+                });
+            }
+
+            if sent == 0 {
+                self.prober.abandon_current();
+            }
+        }
+    }
 }
 
 impl Protocol<TaggedPacket, TaggedPacket, ()> for PacerInterceptor {
@@ -334,6 +423,15 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for PacerInterceptor {
             self.pacer.set_target_bitrate(*bits_per_second);
         }
 
+        // A probe is only worth starting if there is something to fill it with.
+        if self.padding.is_some() {
+            for attribute in &msg.message.attributes {
+                if let Attribute::ProbeRequested(request) = attribute {
+                    self.prober.create_cluster(msg.now, *request);
+                }
+            }
+        }
+
         self.read_queue.push_back(msg);
         Ok(())
     }
@@ -347,6 +445,10 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for PacerInterceptor {
         // of the pacer, so on the write leg it never sees a packet before this interceptor does and
         // the branch had no possible producer. If an application-set target is ever wanted it comes
         // back with its own `RTCEvent` variant, and a test.
+
+        // Padding goes where the traffic goes, so every write says where that is, including the
+        // ones that are not paced.
+        self.transport = Some(msg.transport);
 
         // RTCP is control traffic and mostly time-sensitive — feedback is only useful while it is
         // fresh — so it is not paced.
@@ -372,9 +474,14 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for PacerInterceptor {
         // Nothing waits ahead of it and the budget covers it: it leaves in the call that wrote it,
         // exactly as `handle_timeout(msg.now)` would let it, instead of waiting for a wake-up
         // that only exists to say so. Behind a backlog it takes its turn in the queue, so the
-        // order within a stream never changes.
+        // order within a stream never changes. While a probe is pending or running it takes its
+        // turn too, so that `send_probes` can put it in a slot: media sent past the probe would
+        // not be counted in it, and the probe would read the capacity less that media.
         let bits = Self::bits_of(&msg);
-        if self.queue.is_empty() && self.pacer.can_release(bits) {
+        if self.queue.is_empty()
+            && self.prober.next_probe_time().is_none()
+            && self.pacer.can_release(bits)
+        {
             self.pacer.consume(bits);
             self.sent.record(msg.now, bits);
             self.released.push_back(msg);
@@ -407,6 +514,10 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for PacerInterceptor {
         self.pacer.refill(now);
         self.update_rate(now);
 
+        // Probes first: a slot takes the head of the queue, and what the budget releases after it
+        // is not part of the burst.
+        self.send_probes(now);
+
         while let Some(head) = self.queue.front() {
             let bits = Self::bits_of(head);
             if !self.pacer.can_release(bits) {
@@ -424,11 +535,15 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for PacerInterceptor {
             // interceptor ahead — numbering, and the send history reading the release instant just set.
             self.released.push_back(packet);
         }
+
         Ok(())
     }
 
     fn poll_timeout(&mut self) -> Option<Instant> {
-        self.next_release()
+        [self.next_release(), self.prober.next_probe_time()]
+            .into_iter()
+            .flatten()
+            .min()
     }
 }
 
@@ -452,6 +567,7 @@ impl Interceptor for PacerInterceptor {
 mod tests {
     use super::*;
     use crate::AttributedPacket;
+    use crate::ProbeRequest;
     use shared::TransportContext;
 
     /// 1500 bytes on the wire.
@@ -821,6 +937,104 @@ mod tests {
             2.0 * PACKET_BITS,
             pacer.pacer().target_bitrate(),
             "the packet that left at once is part of the rate"
+        );
+    }
+
+    /// What an application would supply: a packet of whatever size is asked for.
+    struct Padding;
+
+    impl PaddingSource for Padding {
+        fn padding(&mut self, bytes: usize, _now: Instant) -> Option<rtp::Packet> {
+            Some(rtp::Packet {
+                header: rtp::header::Header {
+                    version: 2,
+                    ssrc: 99,
+                    ..Default::default()
+                },
+                payload: vec![0u8; bytes.saturating_sub(12)].into(),
+            })
+        }
+    }
+
+    fn probe_request(now: Instant) -> TaggedPacket {
+        let mut msg = TaggedPacket {
+            now,
+            transport: TransportContext::default(),
+            message: AttributedPacket::new(Packet::Rtcp(vec![])),
+        };
+        msg.message.add(Attribute::ProbeRequested(ProbeRequest {
+            cluster_id: 1,
+            bits_per_second: 1_000_000.0,
+        }));
+        msg
+    }
+
+    fn remote() -> TransportContext {
+        TransportContext {
+            peer_addr: "192.0.2.1:5000".parse().unwrap(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn padding_goes_where_the_audio_went() {
+        let now = Instant::now();
+        let mut pacer = PacerBuilder::new().with_padding_source(Padding).build();
+        pacer.bind_local_stream(&stream(2, "audio/opus"));
+
+        // The first thing written is audio, which is not paced but says where the traffic goes.
+        let mut audio = rtp(now, 2, 0);
+        audio.transport = remote();
+        pacer.handle_write(audio).unwrap();
+        pacer.handle_read(probe_request(now)).unwrap();
+        pacer.handle_timeout(now).unwrap();
+
+        let sent: Vec<_> = std::iter::from_fn(|| pacer.poll_write()).collect();
+        let padding: Vec<_> = sent
+            .iter()
+            .filter(|packet| packet.message.has(&Attribute::Padding))
+            .collect();
+        assert!(!padding.is_empty());
+        assert!(padding.iter().all(|packet| packet.transport == remote()));
+    }
+
+    #[test]
+    fn nothing_is_padded_before_anything_is_written() {
+        let now = Instant::now();
+        let mut pacer = PacerBuilder::new().with_padding_source(Padding).build();
+
+        pacer.handle_read(probe_request(now)).unwrap();
+        pacer.handle_timeout(now).unwrap();
+
+        assert!(pacer.poll_write().is_none(), "no destination, no padding");
+        assert_eq!(None, pacer.poll_timeout(), "and the cluster is given up");
+    }
+
+    #[test]
+    fn media_written_during_a_probe_is_part_of_it() {
+        let now = Instant::now();
+        let mut pacer = PacerBuilder::new().with_padding_source(Padding).build();
+        pacer.handle_write(rtp(now, 1, 0)).unwrap();
+        assert_eq!(vec![0], drain(&mut pacer));
+
+        pacer.handle_read(probe_request(now)).unwrap();
+        // The budget covers it, but a probe is pending: it waits for its slot.
+        pacer.handle_write(rtp(now, 1, 1)).unwrap();
+        assert_eq!(1, pacer.queued());
+        pacer.handle_timeout(now).unwrap();
+
+        let sent: Vec<_> = std::iter::from_fn(|| pacer.poll_write()).collect();
+        let media = sent
+            .iter()
+            .find(
+                |packet| matches!(&packet.message.packet, Packet::Rtp(rtp) if rtp.header.ssrc == 1),
+            )
+            .expect("the media packet left");
+        assert!(
+            media.message.attributes.iter().any(
+                |attribute| matches!(attribute, Attribute::Probe(info) if info.cluster_id == 1)
+            ),
+            "it carries the cluster it was sent in"
         );
     }
 }

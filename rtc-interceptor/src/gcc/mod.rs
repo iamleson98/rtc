@@ -13,12 +13,15 @@
 //!                  the delay gradient         the trend
 //! ```
 
+pub(crate) mod acked;
+pub(crate) mod alr;
 pub(crate) mod arrival_group;
 pub(crate) mod estimator;
 pub(crate) mod kalman;
 pub(crate) mod loss;
 pub(crate) mod overuse;
-pub(crate) mod rate_calc;
+pub(crate) mod probe_controller;
+pub(crate) mod probe_estimator;
 pub(crate) mod rate_control;
 pub(crate) mod slope;
 pub(crate) mod state;

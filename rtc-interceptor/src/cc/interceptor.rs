@@ -2,12 +2,14 @@
 
 use super::estimator::BandwidthEstimator;
 use crate::Interceptor;
+use crate::probe::probe_of;
 use crate::rtpfb::convert::{convert_ccfb, convert_twcc};
 use crate::rtpfb::history::History;
 use crate::stream_info::StreamInfo;
 use crate::twcc::stream_supports_twcc;
-use crate::{Attribute, Packet, TaggedPacket};
+use crate::{Attribute, AttributedPacket, Packet, TaggedPacket};
 use sansio::Protocol;
+use shared::TransportContext;
 use shared::error::Error;
 use shared::hash::FastMap;
 use shared::marshal::{MarshalSize, Unmarshal};
@@ -105,6 +107,15 @@ impl<E: BandwidthEstimator> CongestionControlBuilder<E> {
 /// milliseconds; counting that as network delay is exactly the error that makes a delay-based
 /// estimate collapse.
 ///
+/// # Probing
+///
+/// The estimator decides when to probe ([`BandwidthEstimator::poll_probe`]) and this interceptor
+/// carries the request to the pacer as [`Attribute::ProbeRequested`] — on the feedback packet that
+/// prompted it, or on an empty RTCP packet when a timer did. The other way, each outgoing packet's
+/// [`Attribute::Probe`] is kept in the send history, so its feedback is measured as part of its
+/// cluster, and a packet marked [`Attribute::Padding`] is reported to the estimator as padding
+/// rather than media.
+///
 /// # How the estimate gets out
 ///
 /// On the read leg, attached to the feedback packet that produced it, as
@@ -146,6 +157,17 @@ impl<E: BandwidthEstimator> CongestionControlInterceptor<E> {
         rtp::extension::transport_cc_extension::TransportCcExtension::unmarshal(&mut payload)
             .ok()
             .map(|extension| extension.transport_sequence)
+    }
+
+    /// Put every probe the estimator has decided on onto `packet`, for the pacer to read.
+    /// Returns whether there were any.
+    fn attach_probes(&mut self, packet: &mut AttributedPacket) -> bool {
+        let mut attached = false;
+        while let Some(request) = self.estimator.poll_probe() {
+            packet.add(Attribute::ProbeRequested(request));
+            attached = true;
+        }
+        attached
     }
 
     /// Feed one inbound RTCP packet to the history. Returns whether it said anything.
@@ -200,6 +222,7 @@ impl<E: BandwidthEstimator> Protocol<TaggedPacket, TaggedPacket, ()>
         if reported {
             let reports = self.history.take_reports();
             self.estimator.on_reports(msg.now, &reports);
+            self.attach_probes(&mut msg.message);
 
             let target = self.estimator.target_bitrate();
             if target != self.last_target {
@@ -222,11 +245,16 @@ impl<E: BandwidthEstimator> Protocol<TaggedPacket, TaggedPacket, ()>
 
     fn handle_write(&mut self, msg: TaggedPacket) -> Result<(), Self::Error> {
         if let Packet::Rtp(ref rtp_packet) = msg.message.packet {
+            self.estimator.on_packet_sent(
+                msg.now,
+                rtp_packet.marshal_size(),
+                msg.message.has(&Attribute::Padding),
+            );
             let twcc_sequence_number = self.twcc_sequence_number(rtp_packet);
             // Only a stream this endpoint is sending and that negotiated transport-wide CC is
             // tracked; anything else has no sequence space the remote will report against.
             if self.streams.contains_key(&rtp_packet.header.ssrc) {
-                self.history.add_outgoing(
+                let id = self.history.add_outgoing(
                     rtp_packet.header.ssrc,
                     rtp_packet.header.sequence_number,
                     twcc_sequence_number.is_some(),
@@ -236,6 +264,10 @@ impl<E: BandwidthEstimator> Protocol<TaggedPacket, TaggedPacket, ()>
                     // enqueue instant instead would charge its queueing delay to the network.
                     msg.now,
                 );
+                // The cluster the pacer sent it in, which its feedback is measured as part of.
+                if let Some(probe) = probe_of(&msg.message) {
+                    self.history.set_probe(id, probe);
+                }
             }
         }
 
@@ -251,6 +283,17 @@ impl<E: BandwidthEstimator> Protocol<TaggedPacket, TaggedPacket, ()>
         self.history
             .prune_before(now.checked_sub(self.prune_horizon).unwrap_or(now));
         self.estimator.handle_timeout(now);
+
+        // A probe decided on without a packet to ride — a timer fired, or the first packet went
+        // out — is carried by an empty RTCP packet, which exists for this.
+        let mut carrier = AttributedPacket::new(Packet::Rtcp(Vec::new()));
+        if self.attach_probes(&mut carrier) {
+            self.read_queue.push_back(TaggedPacket {
+                now,
+                transport: TransportContext::default(),
+                message: carrier,
+            });
+        }
         Ok(())
     }
 

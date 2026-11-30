@@ -27,6 +27,8 @@ const PACKET_BITS: f64 = 12_000.0;
 const PAYLOAD_BYTES: usize = 1488;
 /// How often the far end reports, matching a browser's TWCC cadence.
 const FEEDBACK_INTERVAL: Duration = Duration::from_millis(100);
+/// The gap between packets at the fixtures' 1.2 Mb/s.
+const SEND_INTERVAL_MS: u64 = 10;
 
 #[derive(Clone, Default)]
 struct Recorder {
@@ -416,6 +418,7 @@ fn the_delay_trend_separates_a_steady_path_from_a_queueing_one() {
                 // The far end's clock: an offset from the run's start.
                 arrival: Some(at.duration_since(epoch)),
                 ecn: rtcp::transport_feedbacks::cc_feedback_report::Ecn::default(),
+                probe: None,
             });
         }
         slope.flush();
@@ -476,6 +479,7 @@ fn usage_over(profile: PathProfile) -> Vec<rtc_interceptor::Usage> {
             departure: offered[index],
             arrival: Some(at.duration_since(epoch)),
             ecn: rtcp::transport_feedbacks::cc_feedback_report::Ecn::default(),
+            probe: None,
         };
         if let Some(trend) = slope.accumulate(&report) {
             usages.push(detector.update(trend.at, trend.estimate_ms));
@@ -517,6 +521,28 @@ fn gcc_trajectory(
     widen_after: Option<Duration>,
     initial: f64,
 ) -> Vec<f64> {
+    gcc_samples(profile, packets, SEND_INTERVAL_MS, widen_after, initial)
+        .into_iter()
+        .map(|sample| sample.target)
+        .collect()
+}
+
+/// What `Gcc` reported after one batch of feedback.
+struct Sample {
+    target: f64,
+    delay_based: f64,
+    acknowledged: Option<f64>,
+}
+
+/// [`gcc_trajectory`] with a packet every `interval_ms`, for a sender that offers less than the
+/// fixtures' 1.2 Mb/s, and the acknowledged rate beside each target.
+fn gcc_samples(
+    profile: PathProfile,
+    packets: u64,
+    interval_ms: u64,
+    widen_after: Option<Duration>,
+    initial: f64,
+) -> Vec<Sample> {
     use rtc_interceptor::{BandwidthEstimator, GCC_MAX_BITRATE, GCC_MIN_BITRATE, Gcc};
 
     let epoch = Instant::now();
@@ -526,16 +552,20 @@ fn gcc_trajectory(
     }
     let mut gcc = Gcc::new(initial, GCC_MIN_BITRATE, GCC_MAX_BITRATE);
     let mut offered = Vec::new();
-    let mut trajectory = vec![gcc.target_bitrate()];
+    let mut trajectory = vec![Sample {
+        target: gcc.target_bitrate(),
+        delay_based: gcc.delay_based_bitrate(),
+        acknowledged: None,
+    }];
 
     for step in 0..packets {
-        let at = epoch + Duration::from_millis(step * 10);
+        let at = epoch + Duration::from_millis(step * interval_ms);
         path.offer(at, step as u16, PACKET_BITS);
         offered.push(at);
         path.drain_to(at);
 
         // Report every 100 ms, as a browser would.
-        if step % 10 == 9 {
+        if (step + 1) * interval_ms / 100 > step * interval_ms / 100 {
             let reports: Vec<PacketReport> = path
                 .take_arrivals()
                 .into_iter()
@@ -552,12 +582,17 @@ fn gcc_trajectory(
                         departure: offered[index],
                         arrival: arrival.at.map(|at| at.duration_since(epoch)),
                         ecn: rtcp::transport_feedbacks::cc_feedback_report::Ecn::default(),
+                        probe: None,
                     }
                 })
                 .collect();
             if !reports.is_empty() {
                 gcc.on_reports(at, &reports);
-                trajectory.push(gcc.target_bitrate());
+                trajectory.push(Sample {
+                    target: gcc.target_bitrate(),
+                    delay_based: gcc.delay_based_bitrate(),
+                    acknowledged: gcc.stats().acknowledged_bitrate,
+                });
             }
         }
     }
@@ -663,5 +698,62 @@ fn gcc_climbs_back_after_the_path_widens() {
     assert!(
         after > before,
         "a path that widened must be climbed back into: bottomed out at {before}, ended at {after}"
+    );
+}
+
+/// **The sender that offers less than the path carries.** A call whose encoder produces 250 kb/s
+/// on a 20 Mb/s link with an 80 ms round trip: nothing is queued and nothing is lost, so the only
+/// evidence the estimator has is how much the sender chose to send.
+///
+/// A quiet queue says the path can carry what is being sent, not more. Without a cap the target
+/// climbs on that silence to a rate nothing has shown the path can carry (it passed 1.3 Mb/s in
+/// this run before the cap existed), and then the first real queue is a collapse from there.
+/// Probing, which is what lets a sender find out it may send more, is a separate mechanism; here
+/// the target must grow to the cap, stay at it, and not move.
+#[test]
+fn gcc_app_limited_sender_stays_inside_the_acknowledged_cap() {
+    // One 12 000-bit packet every 48 ms is 250 kb/s.
+    let samples = gcc_samples(PathProfile::fast_link(), 600, 48, None, 300_000.0);
+
+    // The delay half only ever rises to 1.5 × what is acknowledged plus 10 kb/s. The combined
+    // target can still rise a little after the acknowledged reading dips, towards the delay half
+    // it is under, so it is held to the cap set by the best reading seen.
+    let mut best_acknowledged = 0.0f64;
+    let mut highest = 0.0f64;
+    for pair in samples.windows(2) {
+        let (before, after) = (&pair[0], &pair[1]);
+        if let Some(acknowledged) = after.acknowledged {
+            best_acknowledged = best_acknowledged.max(acknowledged);
+            if after.delay_based > before.delay_based {
+                assert!(
+                    after.delay_based <= 1.5 * acknowledged + 10_000.0 + 1.0,
+                    "the delay half rose to {} with only {acknowledged} acknowledged",
+                    after.delay_based
+                );
+            }
+        }
+        highest = highest.max(after.target);
+        // Until the first reading the cap comes from the 300 kb/s the run starts at.
+        assert!(
+            after.target <= 1.5 * best_acknowledged.max(300_000.0) + 10_000.0 + 1.0,
+            "the target {} is above the cap for the best acknowledged rate {best_acknowledged}",
+            after.target
+        );
+    }
+    assert!(
+        highest < 500_000.0,
+        "250 kb/s acknowledged must not carry the target past 500 kb/s, reached {highest}"
+    );
+
+    // Stable: after the first few seconds it neither collapses nor wanders.
+    let settled: Vec<f64> = samples[40..].iter().map(|sample| sample.target).collect();
+    let lowest = settled.iter().copied().fold(f64::INFINITY, f64::min);
+    assert!(
+        lowest >= 250_000.0,
+        "a clean path must not push the target under what is being sent: {lowest}"
+    );
+    assert!(
+        settled.iter().copied().fold(0.0, f64::max) / lowest < 1.5,
+        "the target should be steady, spanning {lowest} to {highest}"
     );
 }

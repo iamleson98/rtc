@@ -1,6 +1,7 @@
 //! What was sent, joined with what the receiver said about it.
 
 use super::acknowledgement::{Acknowledgement, PacketReport};
+use crate::probe::ProbeInfo;
 use rtcp::transport_feedbacks::cc_feedback_report::Ecn;
 use shared::hash::FastMap;
 use std::time::{Duration, Instant};
@@ -80,10 +81,21 @@ impl History {
                 departure,
                 arrival: None,
                 ecn: Ecn::NotEct,
+                probe: None,
             },
         );
 
         id
+    }
+
+    /// Note that the packet recorded as `id` was sent as part of a probe cluster.
+    ///
+    /// Separate from [`add_outgoing`](Self::add_outgoing) so that call keeps its shape; a packet
+    /// that was not a probe is simply never named here. `id` is what `add_outgoing` returned.
+    pub fn set_probe(&mut self, id: u64, probe: ProbeInfo) {
+        if let Some(packet) = self.packets.get_mut(&id) {
+            packet.probe = Some(probe);
+        }
     }
 
     /// Apply TWCC feedback, returning the round trip time it implies.

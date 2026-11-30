@@ -1,5 +1,6 @@
 //! The seam a congestion control algorithm plugs into.
 
+use crate::probe::ProbeRequest;
 use crate::rtpfb::acknowledgement::PacketReport;
 use std::time::Instant;
 
@@ -45,6 +46,26 @@ pub trait BandwidthEstimator: Send + Sync {
     /// [`handle_timeout`](Self::handle_timeout); a change is what reaches the pacer.
     fn target_bitrate(&self) -> f64;
 
+    /// A packet has just left this endpoint, `size` bytes on the wire.
+    ///
+    /// `padding` is true for a packet the application's
+    /// [`PaddingSource`](crate::PaddingSource) supplied and false for media. Called for every RTP
+    /// packet, including those of streams the history does not track and including audio, since
+    /// what an estimator wants to know is how much the application chose to send. The first call
+    /// is also the first evidence that the transport is writable.
+    ///
+    /// Most estimators have no use for it.
+    fn on_packet_sent(&mut self, _now: Instant, _size: usize, _padding: bool) {}
+
+    /// A probe this estimator wants sent, if it has decided on one.
+    ///
+    /// Taken repeatedly after every call that may have produced some, until `None`. The
+    /// interceptor hands each on to the pacer, which sends it only if it has somewhere to get the
+    /// bytes from. Most estimators never probe.
+    fn poll_probe(&mut self) -> Option<ProbeRequest> {
+        None
+    }
+
     /// Periodic work, for an estimator that has any. Most do not.
     fn handle_timeout(&mut self, _now: Instant) {}
 
@@ -75,6 +96,9 @@ pub struct EstimatorStats {
     pub delay_based_bitrate: Option<f64>,
     /// The loss-based half of the estimate, in bits per second.
     pub loss_based_bitrate: Option<f64>,
+    /// The throughput the remote has acknowledged, in bits per second: what the sender is actually
+    /// getting across, as opposed to what the estimate says it could.
+    pub acknowledged_bitrate: Option<f64>,
     /// Fraction of packets the remote reported lost, over whatever window the estimator uses.
     pub packet_loss: Option<f64>,
     /// Round trip time implied by the most recent feedback.
@@ -129,6 +153,7 @@ mod tests {
             departure,
             arrival: arrived.then(|| Duration::from_millis(10)),
             ecn: Ecn::default(),
+            probe: None,
         }
     }
 

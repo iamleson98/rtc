@@ -266,6 +266,7 @@ pub(crate) mod keyframe_requests;
 pub(crate) mod nack;
 pub(crate) mod pacing;
 pub(crate) mod packet;
+pub(crate) mod probe;
 pub(crate) mod report;
 pub(crate) mod rfc8888;
 pub(crate) mod rtpfb;
@@ -286,6 +287,8 @@ pub use flexfec::draft03::sender::{
     DEFAULT_NUM_FEC_PACKETS, DEFAULT_NUM_MEDIA_PACKETS, FlexFec03SendBuilder,
     FlexFec03SendInterceptor,
 };
+pub use gcc::acked::AckedBitrateEstimator;
+pub use gcc::alr::AlrDetector;
 pub use gcc::arrival_group::{
     ArrivalGroup, ArrivalGroupAccumulator, DEFAULT_BURST_INTERVAL as GCC_DEFAULT_BURST_INTERVAL,
     InterGroupDelay,
@@ -296,14 +299,16 @@ pub use gcc::estimator::{
 };
 pub use gcc::kalman::Kalman;
 pub use gcc::loss::{
-    DEFAULT_HIGH_LOSS as GCC_HIGH_LOSS, DEFAULT_LOSS_INTERVAL as GCC_LOSS_INTERVAL,
-    DEFAULT_LOW_LOSS as GCC_LOW_LOSS, LossController,
+    DEFAULT_HIGH_LOSS as GCC_HIGH_LOSS, DEFAULT_LOW_LOSS as GCC_LOW_LOSS, LossController,
 };
 pub use gcc::overuse::{DEFAULT_OVERUSE_TIME as GCC_DEFAULT_OVERUSE_TIME, OveruseDetector, Usage};
-pub use gcc::rate_calc::{DEFAULT_WINDOW as GCC_RATE_WINDOW, RateCalculator};
+pub use gcc::probe_controller::{
+    DEFAULT_MAX_PROBING_BITRATE as GCC_MAX_PROBING_BITRATE, ProbeController,
+};
+pub use gcc::probe_estimator::ProbeBitrateEstimator;
 pub use gcc::rate_control::{
     DEFAULT_DECREASE_FACTOR as GCC_DECREASE_FACTOR, DEFAULT_INCREASE_FACTOR as GCC_INCREASE_FACTOR,
-    DEFAULT_RATE_CONTROL_INTERVAL as GCC_RATE_CONTROL_INTERVAL, RateController,
+    RateController,
 };
 pub use gcc::slope::{DelayTrend, SlopeEstimator};
 pub use gcc::state::RateControlState;
@@ -336,6 +341,7 @@ pub use packetdump::{
     LogSink, PacketDump, PacketDumpBuilder, PacketDumpSink, RtcpBinaryFormatter,
     RtcpCompoundFilter, RtpBinaryFormatter,
 };
+pub use probe::{NoPadding, PaddingSource, ProbeInfo, ProbeRequest};
 pub use registry::{Registry, Slot};
 pub use report::receiver::{ReceiverReportBuilder, ReceiverReportInterceptor};
 pub use report::sender::{SenderReportBuilder, SenderReportInterceptor};
