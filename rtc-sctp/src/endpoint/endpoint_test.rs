@@ -3831,6 +3831,59 @@ fn kps_repro_816_reordered_reset_before_data_must_not_lose_data() -> Result<()> 
     Ok(())
 }
 
+/// A reset request that arrives ahead of its data is answered "in progress" (RFC 6525 5.2.7), and
+/// that is not an answer: the sender keeps the request until a final result comes. When the data
+/// then arrives and the deferred reset is performed, the other direction is reset too, and the
+/// request is then settled.
+#[test]
+fn reordered_reset_in_progress_is_not_final() -> Result<()> {
+    let si: u16 = 1;
+    let msg = Bytes::from_static(b"payload");
+
+    let (mut pair, client_ch, server_ch) = create_association_pair(AckMode::NoDelay, 0)?;
+    establish_session_pair(&mut pair, client_ch, server_ch, si)?;
+
+    let now = pair.time;
+    pair.client_stream(client_ch, si)?
+        .write_sctp(now, &msg, PayloadProtocolIdentifier::Binary)?;
+    let now = pair.time;
+    pair.client_stream(client_ch, si)?.stop(now)?;
+    pair.drive_client();
+    assert_eq!(2, pair.server.inbound.len(), "DATA and RECONFIG separately");
+
+    // RECONFIG first, DATA second. Only the RECONFIG, which the server answers in progress.
+    let mut pkts: Vec<_> = pair.server.inbound.drain(..).collect();
+    pkts.reverse();
+    let data = pkts.pop().unwrap();
+    pair.server.inbound.extend(pkts);
+    pair.drive_server();
+    assert!(
+        pair.server_conn_mut(server_ch).stream(si).is_ok(),
+        "the reset must wait for the data"
+    );
+    pair.drive_client();
+    assert!(
+        !pair.client_conn_mut(client_ch).reconfigs.is_empty(),
+        "in progress settled the request"
+    );
+
+    // The data completes the reset, which is reciprocated; the peer's answer settles it.
+    pair.server.inbound.push_back(data);
+    let _ = deliver_to_server_rtc_style(&mut pair, server_ch);
+    assert!(pair.server_conn_mut(server_ch).stream(si).is_err());
+    assert!(
+        !pair.server_conn_mut(server_ch).reconfigs.is_empty(),
+        "the reset of the other direction was not requested"
+    );
+    pair.drive();
+    assert!(
+        pair.client_conn_mut(client_ch).stream(si).is_err(),
+        "the reset was not reciprocated"
+    );
+    assert!(pair.client_conn_mut(client_ch).reconfigs.is_empty());
+    Ok(())
+}
+
 /// The reset is what gets deferred, not the unregistration — so the two
 /// invariants that shape has to keep:
 ///

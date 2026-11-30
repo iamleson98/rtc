@@ -231,7 +231,7 @@ pub struct Association {
 
     // Reconfig
     my_next_rsn: u32,
-    reconfigs: HashMap<u32, ChunkReconfig>,
+    pub(crate) reconfigs: HashMap<u32, ChunkReconfig>,
     reconfig_requests: HashMap<u32, ParamOutgoingResetRequest>,
 
     // Non-RFC internal data
@@ -2231,9 +2231,13 @@ impl Association {
             self.reset_streams_if_any(p, true, reply)?;
             Ok(())
         } else if let Some(p) = raw.as_any().downcast_ref::<ParamReconfigResponse>() {
-            self.reconfigs.remove(&p.reconfig_response_sequence_number);
-            if self.reconfigs.is_empty() {
-                self.timers.stop(Timer::Reconfig);
+            // In progress is not an answer (RFC 6525 5.2.7): the request stays queued, so the
+            // reconfig timer retransmits it until the peer gives a final result.
+            if p.result != ReconfigResult::InProgress {
+                self.reconfigs.remove(&p.reconfig_response_sequence_number);
+                if self.reconfigs.is_empty() {
+                    self.timers.stop(Timer::Reconfig);
+                }
             }
             Ok(())
         } else {

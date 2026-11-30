@@ -825,7 +825,8 @@ fn test_media_from_another_address_is_not_liveness() {
     let other = "3.3.3.3:3000".parse().unwrap();
     let t = now + Duration::from_secs(6);
 
-    assert!(agent.record_media_on_selected_pair(t, other));
+    // An address that never passed a connectivity check is neither accepted nor liveness.
+    assert!(!agent.record_media_on_selected_pair(t, other));
     agent.validate_selected_pair(t);
     assert_eq!(ConnectionState::Disconnected, agent.state());
 }

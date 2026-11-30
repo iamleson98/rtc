@@ -115,6 +115,11 @@ pub struct DTLSConn {
 /// authenticated before then, so anyone who can send to the port could otherwise grow the queue
 /// without limit.
 pub(crate) const MAX_ENCRYPTED_PACKET_QUEUE_SIZE: usize = 100;
+/// Most application data records held, and most bytes in them, while the handshake is still
+/// running. Until it completes the sender is unauthenticated, and nothing is read from the queue.
+/// Anything past the bounds is dropped, as if lost.
+pub(crate) const MAX_EARLY_APPLICATION_RECORDS: usize = 64;
+pub(crate) const MAX_EARLY_APPLICATION_BYTES: usize = 128 * 1024;
 
 impl DTLSConn {
     /// Creates a connection in the given role, ready to handshake.
@@ -898,6 +903,24 @@ impl DTLSConn {
                         }),
                         Some(Error::ErrApplicationDataEpochZero),
                     );
+                }
+
+                // Not delivered until the handshake completes, so bounded until then.
+                if !self.is_handshake_completed()
+                    && (self.incoming_decrypted_packets.len() >= MAX_EARLY_APPLICATION_RECORDS
+                        || self
+                            .incoming_decrypted_packets
+                            .iter()
+                            .map(BytesMut::len)
+                            .sum::<usize>()
+                            + a.data.len()
+                            > MAX_EARLY_APPLICATION_BYTES)
+                {
+                    debug!(
+                        "{}: early application data queue is full, dropping packet",
+                        srv_cli_str(self.is_client)
+                    );
+                    return (false, None, None);
                 }
 
                 self.replay_detector[h.epoch as usize].accept();

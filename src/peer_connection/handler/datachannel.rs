@@ -15,7 +15,7 @@ use crate::peer_connection::transport::dtls::role::RTCDtlsRole;
 use crate::peer_connection::transport::sctp::SctpTransport;
 use crate::statistics::accumulator::RTCStatsAccumulator;
 use log::{debug, warn};
-use sctp::PayloadProtocolIdentifier;
+use sctp::{PayloadProtocolIdentifier, StreamId};
 use shared::TransportContext;
 use shared::error::{Error, Result};
 use std::collections::VecDeque;
@@ -151,6 +151,44 @@ impl<'a> DataChannelHandler<'a> {
         "DataChannelHandler"
     }
 
+    /// Whether only this side may open a data channel on `stream_id`: the DTLS client chooses
+    /// even stream ids, and the server odd ones (RFC 8832 section 6). Channels negotiated
+    /// out-of-band can have any, but are not opened by the peer.
+    fn is_local_stream_id(&self, stream_id: StreamId) -> bool {
+        match self.stream_ids.resolve().0 {
+            RTCDtlsRole::Client => stream_id.is_multiple_of(2),
+            RTCDtlsRole::Server => !stream_id.is_multiple_of(2),
+            // Not resolved, so there are no local ids either.
+            _ => false,
+        }
+    }
+
+    /// Resets the stream of a channel that was refused, as closing a channel does, instead of
+    /// acknowledging it.
+    fn reset_stream(
+        &mut self,
+        now: Instant,
+        data_channel_internal: &mut RTCDataChannelInternal,
+    ) -> Result<()> {
+        use sansio::Protocol;
+
+        let data_channel = data_channel_internal
+            .data_channel
+            .as_mut()
+            .ok_or(Error::ErrDataChannelNotExisted)?;
+        // The DATA_CHANNEL_ACK
+        while data_channel.poll_write().is_some() {}
+        data_channel.close()?;
+        while let Some(data_channel_message) = data_channel.poll_write() {
+            self.ctx.write_outs.push_back(TaggedRTCMessageInternal {
+                now,
+                transport: TransportContext::default(),
+                message: RTCMessageInternal::Dtls(DTLSMessage::Sctp(data_channel_message)),
+            });
+        }
+        Ok(())
+    }
+
     /// Fires `OnClose` for a channel that has been removed, and counts it as closed.
     ///
     /// The event names the channel by handle, as every application-facing event does; the
@@ -265,12 +303,21 @@ impl<'a>
                 }
                 opened
             } else {
-                let data_channel_internal = RTCDataChannelInternal::accept(
+                let mut data_channel_internal = RTCDataChannelInternal::accept(
                     message.association_handle,
                     message.stream_id,
                     message.ppi,
                     &message.payload,
                 )?;
+
+                if self.is_local_stream_id(stream_id) {
+                    warn!(
+                        "refusing data channel: the peer may not open stream {} (RFC 8832 section 6)",
+                        stream_id
+                    );
+                    self.reset_stream(now, &mut data_channel_internal)?;
+                    return Ok(());
+                }
 
                 self.data_channels.insert(data_channel_internal);
                 true
@@ -1261,5 +1308,98 @@ mod tests {
                 .any(|e| matches!(e, DataChannelEvent::Message(_))),
             "a buffered message must never be delivered after the timeout"
         );
+    }
+
+    /// A DATA_CHANNEL_OPEN from the peer on `stream_id`.
+    fn open_message(stream_id: StreamId) -> DataChannelMessage {
+        use datachannel::message::message_channel_open::{
+            CHANNEL_PRIORITY_NORMAL, ChannelType, DataChannelOpen,
+        };
+        let open = Message::DataChannelOpen(DataChannelOpen {
+            channel_type: ChannelType::Reliable,
+            priority: CHANNEL_PRIORITY_NORMAL,
+            reliability_parameter: 0,
+            label: b"peer".to_vec(),
+            protocol: vec![],
+        })
+        .marshal()
+        .unwrap();
+        DataChannelMessage {
+            association_handle: 0,
+            stream_id,
+            ppi: PayloadProtocolIdentifier::Dcep,
+            payload: BytesMut::from(&open[..]),
+            negotiated: false,
+        }
+    }
+
+    /// The DTLS client opens channels on even stream ids and the server on odd ones (RFC 8832
+    /// section 6). The peer cannot open one on an id this side may choose for its own: it is
+    /// refused with a stream reset, never acknowledged.
+    #[test]
+    fn peer_cannot_open_a_channel_on_a_local_stream_id() {
+        for (role, local, remote) in [
+            (RTCDtlsRole::Client, [0, 2, 65534], [1, 3, 65533]),
+            (RTCDtlsRole::Server, [1, 3, 65533], [0, 2, 65534]),
+        ] {
+            let now = Instant::now();
+            let mut ctx = DataChannelHandlerContext::new(now);
+            let (mut data_channels, _) = registry(vec![]);
+            let mut stats = RTCStatsAccumulator::new();
+            let mut handler = DataChannelHandler::new(
+                &mut ctx,
+                &mut data_channels,
+                &mut stats,
+                None,
+                StreamIdInputs::fixed(role, None),
+            );
+            let mut open = |stream_id| {
+                handler
+                    .handle_read(TaggedRTCMessageInternal {
+                        now,
+                        transport: TransportContext::default(),
+                        message: RTCMessageInternal::Dtls(DTLSMessage::Sctp(open_message(
+                            stream_id,
+                        ))),
+                    })
+                    .unwrap();
+            };
+
+            for stream_id in local {
+                open(stream_id);
+            }
+            drop(open);
+            assert!(
+                local
+                    .iter()
+                    .all(|id| data_channels.get_by_stream_mut(id).is_none()),
+                "{role:?}: a channel was opened on a local stream id"
+            );
+
+            let mut handler = DataChannelHandler::new(
+                &mut ctx,
+                &mut data_channels,
+                &mut stats,
+                None,
+                StreamIdInputs::fixed(role, None),
+            );
+            for stream_id in remote {
+                handler
+                    .handle_read(TaggedRTCMessageInternal {
+                        now,
+                        transport: TransportContext::default(),
+                        message: RTCMessageInternal::Dtls(DTLSMessage::Sctp(open_message(
+                            stream_id,
+                        ))),
+                    })
+                    .unwrap();
+            }
+            assert!(
+                remote
+                    .iter()
+                    .all(|id| data_channels.get_by_stream_mut(id).is_some()),
+                "{role:?}: a channel on the peer's own stream ids was refused"
+            );
+        }
     }
 }

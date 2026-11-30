@@ -143,9 +143,9 @@ impl Unmarshal for Header {
 impl Header {
     /// The number of bytes the header occupies at the front of `buf`, extension block included.
     ///
-    /// This is the true size on the wire, which can exceed [`MarshalSize::marshal_size`] when a
-    /// sender padded the extension block; anything that treats the header as a unit (SRTP
-    /// encryption starts after it and authenticates it) must use this, not the re-computed size.
+    /// This is the true size on the wire, read from the bytes rather than re-computed from a
+    /// parsed header as [`MarshalSize::marshal_size`] is; anything that treats the header as a
+    /// unit (SRTP encryption starts after it and authenticates it) must use this.
     ///
     /// # Errors
     ///
@@ -281,7 +281,8 @@ pub(crate) struct ExtensionElement {
 /// ends at `end`, skipping padding bytes (and counting them in `padding`).
 ///
 /// `Ok(None)` marks the end of the block: its last byte was reached, or the reserved id (15) or an
-/// id of 0 that carries a non-zero length ended the extensions early.
+/// id of 0 that carries a non-zero length ended the extensions early, in which case the bytes
+/// left in the block count as padding.
 pub(crate) fn step_extension(
     buf: &[u8],
     start: usize,
@@ -301,10 +302,13 @@ pub(crate) fn step_extension(
         if profile == EXTENSION_PROFILE_ONE_BYTE {
             id = buf[n] >> 4;
             len = ((buf[n] & 0x0F) + 1) as usize;
-            n += 1;
             if id == EXTENSION_ID_RESERVED || id == 0 {
+                // The rest of the block, this byte included, is not looked at. Counting it as
+                // padding keeps `marshal_size` at the size on the wire.
+                *padding += end - n;
                 return Ok(None);
             }
+            n += 1;
         } else {
             id = buf[n];
             n += 1;
@@ -485,9 +489,14 @@ impl Header {
     fn marshal_size_for(&self, extension_payload_len: usize) -> usize {
         let mut head_size = 12 + (self.csrc.len() * CSRC_LENGTH);
         if self.extension {
-            head_size += 4 + (extension_payload_len + self.extensions_padding).div_ceil(4) * 4;
+            head_size += 4 + self.extension_block_len(extension_payload_len);
         }
         head_size
+    }
+
+    /// Length of the extension block, padded to whole words.
+    fn extension_block_len(&self, extension_payload_len: usize) -> usize {
+        (extension_payload_len + self.extensions_padding).div_ceil(4) * 4
     }
 }
 
@@ -570,9 +579,11 @@ impl Marshal for Header {
                 //the payload must be in 32-bit words.
                 return Err(Error::HeaderExtensionPayloadNot32BitWords);
             }
-            let extension_payload_size =
-                ((extension_payload_len + self.extensions_padding) as u16).div_ceil(4);
-            buf.put_u16(extension_payload_size);
+            // Has to agree with marshal_size, so it includes extensions_padding.
+            let extension_block_len = self.extension_block_len(extension_payload_len);
+            let words = u16::try_from(extension_block_len / 4)
+                .map_err(|_| Error::ErrHeaderSizeInsufficientForExtension)?;
+            buf.put_u16(words);
 
             match self.extension_profile {
                 // RFC 8285 RTP One Byte Header Extension
@@ -610,7 +621,7 @@ impl Marshal for Header {
             };
 
             // add padding to reach 4 bytes boundaries
-            for _ in extension_payload_len..extension_payload_size as usize * 4 {
+            for _ in extension_payload_len..extension_block_len {
                 buf.put_u8(0);
             }
         }

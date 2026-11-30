@@ -214,6 +214,9 @@ pub struct Client {
     crypto_provider: Arc<dyn RTCCryptoProvider>,
     stun_serv_addr: Option<SocketAddr>,
     turn_serv_addr: Option<SocketAddr>,
+    /// Where the last response that was signed by the TURN server came from, if not from
+    /// `turn_serv_addr`, as a multi-homed server may answer from another address.
+    turn_serv_alias: Option<SocketAddr>,
     local_addr: SocketAddr,
     transport_protocol: TransportProtocol,
     username: Username,
@@ -262,6 +265,7 @@ impl Client {
             crypto_provider: crypto_provider.clone(),
             stun_serv_addr,
             turn_serv_addr,
+            turn_serv_alias: None,
             local_addr: config.local_addr,
             transport_protocol: config.transport_protocol,
             username: Username::new(ATTR_USERNAME, config.username),
@@ -311,8 +315,13 @@ impl Client {
         //  - Non-STUN message from the STUN server
 
         if is_stun_message(data) {
-            self.handle_stun_message(now, data)
+            self.handle_stun_message(now, data, from)
         } else if ChannelData::is_channel_data(data) {
+            // Nothing in ChannelData is authenticated, so where it is from is all there is.
+            if !self.is_turn_server(from) {
+                debug!("discarding ChannelData from {}, not the TURN server", from);
+                return Ok(());
+            }
             self.handle_channel_data(data)
         } else if self.stun_serv_addr.is_some() && &from == self.stun_serv_addr.as_ref().unwrap() {
             // received from STUN server, but it is not a STUN message
@@ -324,12 +333,31 @@ impl Client {
         }
     }
 
-    fn handle_stun_message(&mut self, now: Instant, data: &[u8]) -> Result<()> {
+    fn is_turn_server(&self, addr: SocketAddr) -> bool {
+        [self.turn_serv_addr, self.turn_serv_alias]
+            .into_iter()
+            .flatten()
+            .any(|server| same_addr(server, addr))
+    }
+
+    fn handle_stun_message(&mut self, now: Instant, data: &[u8], from: SocketAddr) -> Result<()> {
         let mut msg = Message::new();
         msg.raw = data.to_vec();
-        msg.decode()?;
+        // Only a server's mistakes are errors, not what anyone can send.
+        let is_server = self.is_turn_server(from) || self.tr_map.is_waiting_for(from);
+        match msg.decode() {
+            Err(_) if !is_server => {
+                debug!("discarding malformed message from {}", from);
+                return Ok(());
+            }
+            result => result?,
+        }
 
         if msg.typ.class == CLASS_REQUEST {
+            if !is_server {
+                debug!("discarding request from {}", from);
+                return Ok(());
+            }
             return Err(Error::Other(format!(
                 "{:?} : {}",
                 Error::ErrUnexpectedStunrequestMessage,
@@ -338,6 +366,13 @@ impl Client {
         }
 
         if msg.typ.class == CLASS_INDICATION {
+            // Indications are not authenticated, so where they are from is all there is.
+            if matches!(msg.typ.method, METHOD_CONNECTION_ATTEMPT | METHOD_DATA)
+                && !self.is_turn_server(from)
+            {
+                debug!("discarding indication from {}, not the TURN server", from);
+                return Ok(());
+            }
             if msg.typ.method == METHOD_CONNECTION_ATTEMPT {
                 let mut connection_id = ConnectionId::default();
                 connection_id.get_from(&msg)?;
@@ -374,10 +409,30 @@ impl Client {
         // - stun.ClassSuccessResponse
         // - stun.ClassErrorResponse
 
-        if self.tr_map.find(&msg.transaction_id).is_none() {
+        let Some(tr) = self.tr_map.find(&msg.transaction_id) else {
             // silently discard
             debug!("no transaction for {}", msg);
             return Ok(());
+        };
+
+        // What can't be the answer to the request is discarded as if it had never been received
+        // (RFC 8489 section 9.2.5): the transaction keeps waiting for the genuine one. Where it is
+        // from tells little: who knows the transaction id saw the request, and can as well spoof
+        // the address it was sent to.
+        if msg.typ.method != tr.transaction_type.method() {
+            debug!("discarding {}, not the method of the request", msg);
+            return Ok(());
+        }
+        if let Some(key) = &tr.integrity_key {
+            if !is_authentic_response(&mut msg, key, self.crypto_provider.crypto()) {
+                debug!("discarding {}, which is not authentic", msg);
+                return Ok(());
+            }
+            if msg.typ.class == CLASS_SUCCESS_RESPONSE && !self.is_turn_server(from) {
+                // It is signed, so this is where the server sends from, relayed data as well.
+                debug!("TURN server answers from {}", from);
+                self.turn_serv_alias = Some(from);
+            }
         }
 
         if let Some(tr) = self.tr_map.delete(&msg.transaction_id) {
@@ -552,7 +607,7 @@ impl Client {
         };
 
         debug!("client.SendBindingRequestTo call PerformTransaction 1");
-        Ok(self.perform_transaction(now, &msg, to, TransactionType::BindingRequest))
+        Ok(self.perform_transaction(now, &msg, to, TransactionType::BindingRequest, None))
     }
 
     /// send_binding_request sends a new STUN request to the STUN server
@@ -741,13 +796,16 @@ impl Client {
         msg.build(&setters)?;
 
         debug!("client.Allocate call PerformTransaction 1");
-        let tid = self.perform_transaction(
+        // The anonymous request's own id is what the caller gets, and what every event about
+        // the allocation names — the retry after a 401 goes out under a fresh id but reports
+        // under this one.
+        Ok(self.perform_transaction(
             now,
             &msg,
             self.turn_server_addr()?,
             TransactionType::AllocateAttempt,
-        );
-        Ok(authenticated_allocate_id(tid))
+            None,
+        ))
     }
 
     /// The attributes that carry [`AllocateOptions`], for both rounds of an Allocate.
@@ -777,45 +835,43 @@ impl Client {
     ) -> Result<()> {
         match allocate_state {
             TransactionType::AllocateAttempt => {
-                // Anonymous allocate failed, trying to authenticate. Whatever is reported about
-                // it from here on names the id allocate() handed out, as the response does.
+                // Anonymous allocate failed, trying to authenticate. The anonymous request's id
+                // is the one allocate() handed out, so an error here names it as it is.
                 let nonce = match Nonce::get_from_as(&response, ATTR_NONCE) {
                     Ok(nonce) => nonce,
                     Err(err) => {
-                        self.events.push_back(Event::AllocateError(
-                            authenticated_allocate_id(response.transaction_id),
-                            err,
-                        ));
+                        self.events
+                            .push_back(Event::AllocateError(response.transaction_id, err));
                         return Ok(());
                     }
                 };
                 self.realm = match Realm::get_from_as(&response, ATTR_REALM) {
                     Ok(realm) => realm,
                     Err(err) => {
-                        self.events.push_back(Event::AllocateError(
-                            authenticated_allocate_id(response.transaction_id),
-                            err,
-                        ));
+                        self.events
+                            .push_back(Event::AllocateError(response.transaction_id, err));
                         return Ok(());
                     }
                 };
 
-                let integrity = MessageIntegrity::new_long_term_integrity_with_provider(
+                let integrity_key = MessageIntegrity::long_term_integrity_key(
                     self.username.text.clone(),
                     self.realm.text.clone(),
                     self.password.clone(),
                     self.crypto_provider.crypto(),
                 )?;
+                let integrity = MessageIntegrity::new_raw_integrity_with_provider(
+                    integrity_key.clone(),
+                    self.crypto_provider.crypto(),
+                );
 
                 let mut msg = Message::new();
 
-                // make it same as allocate() return value so that client can retrieve it
-                // from Event::AllocateResponse
-                let tid = authenticated_allocate_id(response.transaction_id);
-
-                // Trying to authorize.
+                // A new transaction under a fresh random id (RFC 8489 §6). The transaction
+                // remembers the id allocate() returned, so the caller still hears about this
+                // allocation under the one it holds.
                 let mut setters: Vec<Box<dyn Setter + '_>> = vec![
-                    Box::new(tid),
+                    Box::new(TransactionId::new()),
                     Box::new(MessageType::new(METHOD_ALLOCATE, CLASS_REQUEST)),
                     Box::new(RequestedTransport {
                         protocol: self.allocate_protocol,
@@ -835,10 +891,14 @@ impl Client {
                     now,
                     &msg,
                     self.turn_server_addr()?,
-                    TransactionType::AllocateRequest(nonce),
+                    TransactionType::AllocateRequest {
+                        nonce,
+                        allocation: response.transaction_id,
+                    },
+                    Some(integrity_key),
                 );
             }
-            TransactionType::AllocateRequest(nonce) => {
+            TransactionType::AllocateRequest { nonce, allocation } => {
                 if response.typ.class == CLASS_ERROR_RESPONSE {
                     let mut code = ErrorCodeAttribute::default();
                     let err = if code.get_from(&response).is_err() {
@@ -846,8 +906,7 @@ impl Client {
                     } else {
                         Error::Other(format!("{} (error {})", response.typ, code))
                     };
-                    self.events
-                        .push_back(Event::AllocateError(response.transaction_id, err));
+                    self.events.push_back(Event::AllocateError(allocation, err));
                     return Ok(());
                 }
 
@@ -874,7 +933,7 @@ impl Client {
                 // [webrtc#862](https://github.com/webrtc-rs/webrtc/issues/862).
                 if lifetime.0.is_zero() {
                     self.events.push_back(Event::AllocateError(
-                        response.transaction_id,
+                        allocation,
                         Error::Other(
                             "Allocate success response carried LIFETIME=0; RFC 5766 §6.2 \
                              requires at least the default lifetime"
@@ -904,13 +963,11 @@ impl Client {
                     let mut token = ReservationToken::default();
                     if token.get_from(&response).is_ok() {
                         self.events
-                            .push_back(Event::ReservationToken(response.transaction_id, token.0));
+                            .push_back(Event::ReservationToken(allocation, token.0));
                     }
                 }
-                self.events.push_back(Event::AllocateResponse(
-                    response.transaction_id,
-                    relayed_addr,
-                ));
+                self.events
+                    .push_back(Event::AllocateResponse(allocation, relayed_addr));
             }
             _ => {}
         }
@@ -953,8 +1010,16 @@ impl Client {
         msg: &Message,
         to: SocketAddr,
         transaction_type: TransactionType,
+        integrity_key: Option<Vec<u8>>,
     ) -> TransactionId {
-        self.perform_transaction_from(now, msg, self.local_addr, to, transaction_type)
+        self.perform_transaction_from(
+            now,
+            msg,
+            self.local_addr,
+            to,
+            transaction_type,
+            integrity_key,
+        )
     }
 
     /// As [`perform_transaction`](Self::perform_transaction), from `local_addr`: a `ConnectionBind`
@@ -966,6 +1031,7 @@ impl Client {
         local_addr: SocketAddr,
         to: SocketAddr,
         transaction_type: TransactionType,
+        integrity_key: Option<Vec<u8>>,
     ) -> TransactionId {
         let tr = Transaction::new(TransactionConfig {
             now,
@@ -976,6 +1042,7 @@ impl Client {
             peer_addr: to,
             transport_protocol: self.transport_protocol,
             interval: self.rto_in_ms,
+            integrity_key,
         });
 
         trace!(
@@ -997,4 +1064,19 @@ impl Client {
 
         msg.transaction_id
     }
+}
+
+/// Whether a response to a request that was signed with `key` is authentic. Decoding already
+/// drops what follows MESSAGE-INTEGRITY, apart from FINGERPRINT, so a signed response carries only
+/// attributes the signature covers.
+///
+/// Whoever sees the request can make up a response to it, so one that grants something has to be
+/// signed. Servers can't sign every error, such as 401 (Unauthorized), and many sign none. As
+/// anyone able to make up one error could make up a 401, refusing the others would only keep
+/// genuine ones from being reported.
+fn is_authentic_response(msg: &mut Message, key: &[u8], crypto: &dyn crypto::RTCCrypto) -> bool {
+    if !msg.contains(ATTR_MESSAGE_INTEGRITY) {
+        return msg.typ.class == CLASS_ERROR_RESPONSE;
+    }
+    MessageIntegrity::check(msg, key, crypto).is_ok()
 }

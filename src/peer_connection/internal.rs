@@ -1593,6 +1593,16 @@ impl RTCPeerConnection {
     pub(super) fn add_ice_remote_candidate(&mut self, candidate_value: &str) -> Result<()> {
         let candidate: Candidate = unmarshal_candidate(candidate_value)?;
 
+        // The component id is from 1 to 256 (RFC 8445 section 5.1.1.1). The parser accepts any
+        // 16-bit value, as pion's does, so what the peer supplies is checked here.
+        if !(1..=256).contains(&candidate.component()) {
+            return Err(Error::Other(format!(
+                "{:?}: {} is not from 1 to 256",
+                Error::ErrParseComponent,
+                candidate.component()
+            )));
+        }
+
         // Reject candidates from old generations (W3C addIceCandidate step 8): a candidate that
         // names a username fragment no applied remote description carries belongs to an ICE
         // session that has since been restarted. Like pion, drop it with an error log instead of

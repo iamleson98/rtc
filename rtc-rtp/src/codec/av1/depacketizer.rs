@@ -5,6 +5,7 @@
 
 use bytes::{BufMut, Bytes, BytesMut};
 
+use crate::codec::MAX_REASSEMBLED_UNIT_SIZE;
 use crate::codec::av1::leb128::read_leb128_checked;
 use crate::codec::av1::obu::{
     OBU_FORBIDDEN_BIT, OBU_HAS_EXTENSION_BIT, OBU_HAS_SIZE_BIT, OBU_TYPE_MASK,
@@ -94,30 +95,39 @@ impl Depacketizer for Av1Depacketizer {
                 return Err(Error::ErrShortPacket);
             }
 
-            let obu_buffer = if is_first && obu_z {
-                // The first element continues an OBU from an earlier packet.
-                if self.buffer.is_empty() {
-                    // That packet was lost: skip the orphaned tail.
-                    if is_last {
-                        break;
-                    }
-                    offset += length_field;
-                    obu_offset += 1;
-                    continue;
-                }
-                self.buffer
-                    .extend_from_slice(&payload[offset..offset + length_field]);
-                std::mem::take(&mut self.buffer).freeze()
-            } else {
-                payload.slice(offset..offset + length_field)
-            };
+            let element = payload.slice(offset..offset + length_field);
             offset += length_field;
 
-            // The last element continues in the next packet: hold it back.
+            // The first element continues an OBU from an earlier packet.
+            let is_continuation = is_first && obu_z;
+            if is_continuation && self.buffer.is_empty() {
+                // That packet was lost: skip the orphaned tail.
+                if is_last {
+                    break;
+                }
+                obu_offset += 1;
+                continue;
+            }
+
+            if self.buffer.len() + element.len() > MAX_REASSEMBLED_UNIT_SIZE {
+                self.buffer = BytesMut::new();
+                return Err(Error::ErrReassembledUnitTooLarge);
+            }
+
+            // The last element continues in the next packet: hold it back. Appending in place
+            // keeps reassembly linear in the number of fragments.
             if is_last && obu_y {
-                self.buffer = BytesMut::from(obu_buffer.as_ref());
+                self.buffer.extend_from_slice(&element);
                 break;
             }
+
+            let obu_buffer = if is_continuation {
+                let mut combined = std::mem::take(&mut self.buffer);
+                combined.extend_from_slice(&element);
+                combined.freeze()
+            } else {
+                element
+            };
 
             if obu_buffer.is_empty() {
                 obu_offset += 1;
@@ -131,7 +141,7 @@ impl Depacketizer for Av1Depacketizer {
             }
             let has_extension = header & OBU_HAS_EXTENSION_BIT != 0;
             if has_extension && obu_buffer.len() < 2 {
-                return Err(Error::ErrShortPacket);
+                return Err(Error::ErrPayloadTooSmallForObuExtensionHeader);
             }
             let header_size = if has_extension { 2 } else { 1 };
             let obu_type = (header & OBU_TYPE_MASK) >> 3;
@@ -338,5 +348,149 @@ mod tests {
         assert!(depacketizer.depacketize(&p1).unwrap().is_empty());
         let result = depacketizer.depacketize(&p2).unwrap();
         assert_eq!(result, obu);
+    }
+
+    #[test]
+    fn fragment_chain_is_bounded() {
+        let packet = |aggregation_header: u8, data: &[u8]| {
+            Bytes::from([&[aggregation_header], data].concat())
+        };
+        let chunk = vec![0xab; 60_000];
+        let mut first = vec![0x30]; // Frame OBU
+        first.extend_from_slice(&chunk);
+
+        // The last fragment overruns the limit, and so does one that is to be continued.
+        for (last, n) in [(0x90, 0x00), (0xd0, 0x00)] {
+            let mut depacketizer = Av1Depacketizer::new();
+            assert!(
+                depacketizer
+                    .depacketize(&packet(0x50 | n, &first))
+                    .unwrap()
+                    .is_empty()
+            );
+            let mut buffered = first.len();
+            while buffered + chunk.len() <= MAX_REASSEMBLED_UNIT_SIZE {
+                assert!(
+                    depacketizer
+                        .depacketize(&packet(0xd0, &chunk))
+                        .unwrap()
+                        .is_empty()
+                );
+                buffered += chunk.len();
+                assert_eq!(depacketizer.buffer.len(), buffered);
+            }
+            assert_eq!(
+                depacketizer.depacketize(&packet(last, &chunk)),
+                Err(Error::ErrReassembledUnitTooLarge)
+            );
+            // The rest is skipped, as if the first fragment had been lost.
+            for _ in 0..100 {
+                assert_eq!(
+                    depacketizer.depacketize(&packet(0xd0, &chunk)),
+                    Ok(Bytes::new())
+                );
+                assert!(depacketizer.buffer.is_empty());
+            }
+            assert_eq!(
+                depacketizer.depacketize(&packet(0x10, &[0x30, 1, 2])),
+                Ok(Bytes::from_static(&[0x32, 2, 1, 2]))
+            );
+        }
+    }
+
+    /// Continuing an OBU appends to what is buffered; it used to copy all of it twice per packet.
+    #[test]
+    fn fragments_are_appended_in_place() {
+        let mut depacketizer = Av1Depacketizer::new();
+        let mut fragment = vec![0xab; 1200];
+        fragment[0] = 0x50;
+        fragment[1] = 0x30;
+        depacketizer
+            .depacketize(&Bytes::from(fragment.clone()))
+            .unwrap();
+        fragment[0] = 0xd0;
+        let fragment = Bytes::from(fragment);
+        let mut moves = 0;
+        for _ in 0..3000 {
+            let before = depacketizer.buffer.as_ptr();
+            depacketizer.depacketize(&fragment).unwrap();
+            moves += usize::from(depacketizer.buffer.as_ptr() != before);
+        }
+        assert!(moves <= 16, "the buffer was reallocated {moves} times");
+    }
+
+    /// Fragmenting in the middle of every kind of element gives back what was sent.
+    #[test]
+    fn fragments_are_reassembled() {
+        let mut depacketizer = Av1Depacketizer::new();
+        // [tile OBU] [start of frame OBU], [middle], [end of frame OBU] [another OBU]
+        let mut out = vec![];
+        for packet in [
+            &[0x60, 3, 0x20, 1, 2, 0x30, 3][..],
+            &[0xd0, 4, 5],
+            &[0xa0, 1, 6, 0x28, 7],
+        ] {
+            out.extend(
+                depacketizer
+                    .depacketize(&Bytes::copy_from_slice(packet))
+                    .unwrap(),
+            );
+        }
+        assert_eq!(out, [0x22, 2, 1, 2, 0x32, 4, 3, 4, 5, 6, 0x2a, 1, 7]);
+    }
+
+    /// An OBU too short for the extension header it announces used to panic.
+    #[test]
+    fn obu_without_its_extension_header_is_an_error() {
+        for packet in [
+            &[0x10, 0x34][..],               // no size field
+            &[0x10, 0x36],                   // size field
+            &[0x00, 0x01, 0x34],             // W=0
+            &[0x00, 0x01, 0x36],             // W=0, size field
+            &[0x20, 0x01, 0x36, 0x30, 0x01], // not the last element
+        ] {
+            assert_eq!(
+                Av1Depacketizer::new().depacketize(&Bytes::copy_from_slice(packet)),
+                Err(Error::ErrPayloadTooSmallForObuExtensionHeader),
+                "{packet:x?}"
+            );
+        }
+        // Reassembled from fragments, one of which is empty.
+        let mut depacketizer = Av1Depacketizer::new();
+        depacketizer
+            .depacketize(&Bytes::from_static(&[0x50, 0x36]))
+            .unwrap();
+        assert!(
+            depacketizer
+                .depacketize(&Bytes::from_static(&[0x80, 0x00]))
+                .is_err()
+        );
+    }
+
+    /// Whatever arrives, the depacketizer doesn't panic, and holds no more than what arrived.
+    #[test]
+    fn arbitrary_packets_do_not_panic() {
+        let mut seed = 1u32;
+        let mut random = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 24) as u8
+        };
+        let mut depacketizer = Av1Depacketizer::new();
+        let mut total = 0;
+        for _ in 0..200_000 {
+            let len = random() as usize % 12;
+            let packet: Vec<u8> = (0..len)
+                .map(|_| {
+                    if random() % 2 == 0 {
+                        random() % 8
+                    } else {
+                        random()
+                    }
+                })
+                .collect();
+            total += len;
+            let _ = depacketizer.depacketize(&Bytes::from(packet));
+            assert!(depacketizer.buffer.len() <= total);
+        }
     }
 }
