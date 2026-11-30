@@ -9,6 +9,7 @@
 #[cfg(test)]
 mod h264_test;
 
+use crate::codec::MAX_REASSEMBLED_UNIT_SIZE;
 use crate::packetizer::{Depacketizer, Payloader};
 use shared::error::{Error, Result};
 
@@ -290,12 +291,20 @@ impl Depacketizer for H264Packet {
                     return Err(Error::ErrShortPacket);
                 }
 
+                // As pion does, a fragment that arrives without its start opens a buffer too,
+                // so the output stays byte-for-byte what pion gives (see tests/pion_golden.rs).
+                // The buffer is bounded: a peer cannot grow it without end.
                 if packet[1] & FU_START_BITMASK != 0 || self.fua_buffer.is_none() {
                     self.fua_buffer = Some(BytesMut::new());
                 }
 
+                let fragment = &packet[FUA_HEADER_SIZE..];
                 if let Some(fua_buffer) = &mut self.fua_buffer {
-                    fua_buffer.put(&*packet.slice(FUA_HEADER_SIZE..));
+                    if fua_buffer.len() + fragment.len() > MAX_REASSEMBLED_UNIT_SIZE {
+                        self.fua_buffer = None;
+                        return Err(Error::ErrReassembledUnitTooLarge);
+                    }
+                    fua_buffer.put(fragment);
                 }
 
                 let b1 = packet[1];

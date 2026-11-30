@@ -10,8 +10,12 @@ impl sansio::Protocol<TaggedBytesMut, (), ()> for Agent {
 
     fn handle_read(&mut self, msg: TaggedBytesMut) -> Result<()> {
         self.announce_replaced_selected_pair(msg.now);
-        // demuxing mDNS packet from STUN packet whether peer addr port is MDNS_PORT
-        if msg.transport.peer_addr.port() == MDNS_PORT {
+        // mDNS is what arrives on the mDNS socket. The source port alone proves nothing, as anyone
+        // can send from MDNS_PORT to an ICE socket; it is still required, because RFC 6762 §6 has
+        // responses from any other port ignored.
+        if msg.transport.local_addr.port() == MDNS_PORT
+            && msg.transport.peer_addr.port() == MDNS_PORT
+        {
             let remote_candidates = if let Some(mdns_conn) = &mut self.mdns {
                 mdns_conn.handle_read(msg)?;
 

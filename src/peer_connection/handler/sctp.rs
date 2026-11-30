@@ -215,6 +215,75 @@ impl<'a> SctpHandler<'a> {
         }
     }
 
+    /// Turns one association event that needs no read into the pipeline event it stands for,
+    /// or into the bookkeeping it implies. `Readable` is the caller's: it drains under a budget.
+    fn forward_association_event(
+        events: &mut VecDeque<TaggedRTCEventInternal>,
+        pending: &mut HashSet<(AssociationHandle, StreamId)>,
+        peer_opened: &mut HashSet<(AssociationHandle, StreamId)>,
+        unannounced: &mut HashSet<AssociationHandle>,
+        ch: AssociationHandle,
+        event: Event,
+        now: Instant,
+    ) {
+        let forwarded = match event {
+            Event::HandshakeFailed { reason } => {
+                debug!(
+                    "association_handle {} handshake failed due to {}",
+                    ch.0, reason
+                );
+                None
+            }
+            Event::Connected => {
+                debug!("association_handle {} is connected", ch.0);
+                // Its data waits for the event (see `SctpHandlerContext::unannounced`).
+                unannounced.insert(ch);
+                Some(RTCEventInternal::SCTPHandshakeComplete(ch.0))
+            }
+            Event::AssociationLost { reason, id } => {
+                debug!("association_handle {} is closed due to {}", ch.0, reason);
+                pending.remove(&(ch, id));
+                peer_opened.remove(&(ch, id));
+                Some(RTCEventInternal::SCTPStreamClosed(ch.0, id))
+            }
+            Event::Stream(StreamEvent::Opened { id }) => {
+                // The peer's DATA created this stream. Its first message may be the OPEN
+                // this side's sends must follow.
+                peer_opened.insert((ch, id));
+                None
+            }
+            Event::Stream(StreamEvent::Readable { id }) => {
+                // No inbound packet to drain against (timeout or application read): the
+                // level-triggered read path resumes this stream.
+                pending.insert((ch, id));
+                None
+            }
+            Event::Stream(StreamEvent::BufferedAmountLow { id }) => {
+                debug!(
+                    "association_handle {} stream id {} is buffered amount low",
+                    ch.0, id
+                );
+                Some(RTCEventInternal::SCTPBufferedAmountLow(ch.0, id))
+            }
+            Event::Stream(StreamEvent::BufferedAmountHigh { id }) => {
+                debug!(
+                    "association_handle {} stream id {} is buffered amount high",
+                    ch.0, id
+                );
+                Some(RTCEventInternal::SCTPBufferedAmountHigh(ch.0, id))
+            }
+            // The exact released byte count lets the data channel handler decrement its
+            // synchronous send back-pressure counter (see DataChannelHandler).
+            Event::Stream(StreamEvent::BufferedAmountReleased { id, n_bytes }) => {
+                Some(RTCEventInternal::SCTPBufferReleased(ch.0, id, n_bytes))
+            }
+            _ => None,
+        };
+        if let Some(event) = forwarded {
+            events.push_back(TaggedRTCEventInternal { now, event });
+        }
+    }
+
     /// How many more messages may be pulled out of SCTP before the pipeline is over its bound.
     fn read_budget(&self) -> usize {
         SCTP_PIPELINE_READ_BACKLOG_LIMIT
@@ -266,9 +335,15 @@ impl<'a> SctpHandler<'a> {
                 ctx_pending.insert((ch, id));
                 return Ok(());
             }
-            let Some(chunks) = stream.read_sctp()? else {
-                ctx_pending.remove(&(ch, id));
-                return Ok(());
+            let chunks = match stream.read_sctp() {
+                Ok(Some(chunks)) => chunks,
+                Ok(None) | Err(Error::ErrStreamClosed) => {
+                    // Draining the final message can complete a deferred reset and remove
+                    // the stream. Keep the messages already collected in this batch.
+                    ctx_pending.remove(&(ch, id));
+                    return Ok(());
+                }
+                Err(err) => return Err(err),
             };
             // Reassemble straight into the delivered buffer: one copy instead of the
             // scratch-buffer round-trip (`max_len` preserves the max-message-size bound
@@ -533,34 +608,6 @@ impl<'a>
 
                     while let Some(event) = conn.poll() {
                         match event {
-                            Event::HandshakeFailed { reason } => {
-                                debug!(
-                                    "association_handle {} handshake failed due to {}",
-                                    ch.0, reason
-                                );
-                                //TODO: put it into event_outs?
-                            }
-                            Event::Connected => {
-                                debug!("association_handle {} is connected", ch.0);
-                                self.ctx.event_outs.push_back(TaggedRTCEventInternal {
-                                    now,
-                                    event: RTCEventInternal::SCTPHandshakeComplete(ch.0),
-                                });
-                                // Its data waits for the event (see `unannounced`).
-                                self.ctx.unannounced.insert(*ch);
-                            }
-                            Event::AssociationLost { reason, id } => {
-                                debug!("association_handle {} is closed due to {}", ch.0, reason);
-                                self.ctx.event_outs.push_back(TaggedRTCEventInternal {
-                                    now,
-                                    event: RTCEventInternal::SCTPStreamClosed(ch.0, id),
-                                });
-                            }
-                            Event::Stream(StreamEvent::Opened { id }) => {
-                                // The peer's DATA created this stream. Its first message
-                                // may be the OPEN this side's sends must follow.
-                                self.ctx.peer_opened_streams.insert((*ch, id));
-                            }
                             Event::Stream(StreamEvent::Readable { id }) => {
                                 // Bounded: what is not read stays in the reassembly queue,
                                 // which is what lowers `a_rwnd` and throttles the peer.
@@ -576,36 +623,15 @@ impl<'a>
                                     &mut messages,
                                 )?;
                             }
-                            Event::Stream(StreamEvent::BufferedAmountLow { id }) => {
-                                debug!(
-                                    "association_handle {} stream id {} is buffered amount low",
-                                    ch.0, id
-                                );
-                                self.ctx.event_outs.push_back(TaggedRTCEventInternal {
-                                    now,
-                                    event: RTCEventInternal::SCTPBufferedAmountLow(ch.0, id),
-                                });
-                            }
-                            Event::Stream(StreamEvent::BufferedAmountHigh { id }) => {
-                                debug!(
-                                    "association_handle {} stream id {} is buffered amount high",
-                                    ch.0, id
-                                );
-                                self.ctx.event_outs.push_back(TaggedRTCEventInternal {
-                                    now,
-                                    event: RTCEventInternal::SCTPBufferedAmountHigh(ch.0, id),
-                                });
-                            }
-                            Event::Stream(StreamEvent::BufferedAmountReleased { id, n_bytes }) => {
-                                // Forward the exact released byte count so the data
-                                // channel handler can decrement its synchronous
-                                // send back-pressure counter (see DataChannelHandler).
-                                self.ctx.event_outs.push_back(TaggedRTCEventInternal {
-                                    now,
-                                    event: RTCEventInternal::SCTPBufferReleased(ch.0, id, n_bytes),
-                                });
-                            }
-                            _ => {}
+                            event => Self::forward_association_event(
+                                &mut self.ctx.event_outs,
+                                &mut self.ctx.pending_readable,
+                                &mut self.ctx.peer_opened_streams,
+                                &mut self.ctx.unannounced,
+                                *ch,
+                                event,
+                                now,
+                            ),
                         }
                     }
 
@@ -881,6 +907,21 @@ impl<'a>
     }
 
     fn poll_event(&mut self) -> Option<Self::Eout> {
+        // Application reads can finish a deferred reset without another datagram arriving.
+        // Surface the lifecycle and credit events that produced on this path too.
+        for (ch, conn) in self.ctx.sctp_transport.sctp_associations.iter_mut() {
+            while let Some(event) = conn.poll() {
+                Self::forward_association_event(
+                    &mut self.ctx.event_outs,
+                    &mut self.ctx.pending_readable,
+                    &mut self.ctx.peer_opened_streams,
+                    &mut self.ctx.unannounced,
+                    *ch,
+                    event,
+                    self.ctx.now,
+                );
+            }
+        }
         let evt = self.ctx.event_outs.pop_front()?;
         // The next handler takes this event before any read the pipeline pumps after it, so
         // the association's data may follow from now on (see `SctpHandlerContext::unannounced`).

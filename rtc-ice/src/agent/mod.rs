@@ -93,6 +93,14 @@ pub(crate) struct UfragPwd {
     pub(crate) pending_local_credentials: Option<Credentials>,
 }
 
+/// Most remote candidates an agent holds. Browsers signal a few dozen at most, and each is paired
+/// with every local candidate.
+pub(crate) const MAX_REMOTE_CANDIDATES: usize = 256;
+
+/// Most remote `.local` candidates waiting to be resolved at once. Each is a multicast query,
+/// repeated for as long as it stays unanswered.
+pub(crate) const MAX_PENDING_MDNS_QUERIES: usize = 64;
+
 fn assert_inbound_username(m: &Message, expected_username: &str) -> Result<()> {
     let mut username = Username::new(ATTR_USERNAME, String::new());
     username.get_from(m)?;
@@ -585,6 +593,26 @@ impl Agent {
                 return Err(Error::ErrAddressParseFailed);
             }
 
+            // The same candidate arrives again with every renegotiation.
+            if self
+                .mdns_queries
+                .values()
+                .chain(&self.remote_candidates)
+                .any(|cand| cand.equal(&c))
+            {
+                return Ok(false);
+            }
+
+            if self.mdns_queries.len() >= MAX_PENDING_MDNS_QUERIES {
+                warn!(
+                    "[{}]: ignoring remote mDNS candidate {}: {} are already being resolved",
+                    self.get_name(),
+                    c.address(),
+                    MAX_PENDING_MDNS_QUERIES
+                );
+                return Ok(false);
+            }
+
             if let Some(mdns_conn) = &mut self.mdns {
                 let query_id = mdns_conn.schedule_query(c.address());
                 self.mdns_queries.insert(query_id, c);
@@ -597,8 +625,7 @@ impl Agent {
             return Ok(false);
         }
 
-        self.trigger_request_connectivity_check(vec![c]);
-        Ok(true)
+        Ok(self.trigger_request_connectivity_check(vec![c]))
     }
 
     /// The mDNS-resolved candidates the remote IP policy lets through.
@@ -673,12 +700,26 @@ impl Agent {
         replaced
     }
 
-    fn trigger_request_connectivity_check(&mut self, remote_candidates: Vec<Candidate>) {
+    /// Adds the candidates, pairing each with the local ones. Returns `false` if there was no room
+    /// for some of them.
+    fn trigger_request_connectivity_check(&mut self, remote_candidates: Vec<Candidate>) -> bool {
+        let mut all_added = true;
         for c in remote_candidates {
             if !self.remote_candidates.iter().any(|cand| cand.equal(&c)) {
                 // RFC 8838 §11.4: a signaled candidate that is redundant with a peer-reflexive
                 // one already discovered replaces it.
                 if self.replace_redundant_peer_reflexive_candidate(&c) {
+                    continue;
+                }
+
+                if self.remote_candidates.len() >= MAX_REMOTE_CANDIDATES {
+                    warn!(
+                        "[{}]: ignoring remote candidate {}: already holding {}",
+                        self.get_name(),
+                        c,
+                        MAX_REMOTE_CANDIDATES
+                    );
+                    all_added = false;
                     continue;
                 }
 
@@ -696,6 +737,7 @@ impl Agent {
                 self.request_connectivity_check();
             }
         }
+        all_added
     }
 
     /// Sets the credentials of the remote agent.
@@ -779,11 +821,29 @@ impl Agent {
 
     /// Whether a non-STUN datagram on `transport` should be accepted as media.
     ///
-    /// Guards against accepting media from an address that has not passed a connectivity check.
+    /// Guards against accepting media from an address that has not passed a connectivity check:
+    /// see [`Agent::is_authenticated_remote`]. Accepting it does not refresh consent.
     pub fn is_valid_non_stun_traffic(&mut self, now: Instant, transport: TransportContext) -> bool {
         self.find_local_candidate(transport.local_addr, transport.transport_protocol)
             .is_some()
             && self.validate_non_stun_traffic(now, transport.peer_addr)
+    }
+
+    /// Whether `addr` is a remote address that has completed an authenticated STUN exchange with
+    /// this agent since the last ICE restart, and so may send media.
+    ///
+    /// This is deliberately not limited to the selected pair. Both agents may be using different
+    /// pairs while nomination settles, and a peer whose NAT mapping changes sends from the new
+    /// address as soon as its next check has arrived from there.
+    pub fn is_authenticated_remote(&self, addr: SocketAddr) -> bool {
+        self.remote_candidates
+            .iter()
+            .any(|c| c.last_stun_received.is_some() && c.addr() == addr)
+    }
+
+    /// How many remote candidates the agent holds, counting those still being resolved over mDNS.
+    pub fn remote_candidate_count(&self) -> usize {
+        self.remote_candidates.len() + self.mdns_queries.len()
     }
 
     fn get_timeout_interval(&self) -> Duration {
@@ -1313,6 +1373,13 @@ impl Agent {
         }
         self.remote_candidates.clear();
 
+        // Candidates still being resolved belong to the session that is ending too.
+        for (query_id, _) in self.mdns_queries.drain() {
+            if let Some(mdns_conn) = &mut self.mdns {
+                mdns_conn.cancel_query(query_id);
+            }
+        }
+
         // Candidate pairs reference candidates by index, so once the candidates are
         // removed every pair - and the `selected_pair`/`nominated_pair` indices into
         // the pair list - is dangling and must be dropped to avoid out-of-bounds
@@ -1589,6 +1656,7 @@ impl Agent {
         }
 
         let mut remote_candidate_index = self.find_remote_candidate(remote_addr);
+        let mut authenticated = false;
         if m.typ.class == CLASS_SUCCESS_RESPONSE {
             let Some(remote_credentials) = &self.ufrag_pwd.remote_credentials else {
                 debug!(
@@ -1613,7 +1681,10 @@ impl Agent {
             }
 
             if let Some(remote_index) = &remote_candidate_index {
-                self.handle_success_response(now, m, local_index, *remote_index, remote_addr);
+                // Signed is not enough for a response: it must also answer a request of ours, or
+                // an old one could be replayed.
+                authenticated =
+                    self.handle_success_response(now, m, local_index, *remote_index, remote_addr);
             } else {
                 warn!(
                     "[{}]: discard success message from ({}), no such remote",
@@ -1630,7 +1701,10 @@ impl Agent {
                 remote_addr,
                 remote_candidate_index,
             )? {
-                Some(remote_index) => remote_candidate_index = Some(remote_index),
+                Some(remote_index) => {
+                    remote_candidate_index = Some(remote_index);
+                    authenticated = true;
+                }
                 // A role conflict consumed the request.
                 None => return Ok(()),
             }
@@ -1645,8 +1719,15 @@ impl Agent {
             return Ok(());
         }
 
+        // Only authenticated STUN renews consent (RFC 7675); a Binding indication, or a response
+        // that answers no request of ours, is ordinary traffic.
         if let Some(remote_index) = remote_candidate_index {
-            self.remote_candidates[remote_index].seen(now, false);
+            let remote_candidate = &mut self.remote_candidates[remote_index];
+            if authenticated {
+                remote_candidate.seen(now, false);
+            } else {
+                remote_candidate.set_last_received(now);
+            }
         }
 
         Ok(())
@@ -1917,21 +1998,25 @@ impl Agent {
     }
 
     // Processes non STUN traffic from a remote candidate, and returns true if it is an actual
-    // remote candidate.
+    // remote candidate that has authenticated itself.
     pub(crate) fn validate_non_stun_traffic(
         &mut self,
         now: Instant,
         remote_addr: SocketAddr,
     ) -> bool {
-        self.find_remote_candidate(remote_addr)
-            .is_some_and(|remote_index| {
-                self.remote_candidates[remote_index].set_last_received(now);
-                true
-            })
+        if !self.is_authenticated_remote(remote_addr) {
+            return false;
+        }
+        if let Some(remote_index) = self.find_remote_candidate(remote_addr) {
+            self.remote_candidates[remote_index].set_last_received(now);
+        }
+        true
     }
 
     /// Records inbound non-STUN traffic from `remote_addr` as liveness of the selected pair, the
-    /// way pion's `seen(false)` does for media. Returns whether a pair is selected.
+    /// way pion's `seen(false)` does for media. Returns whether the datagram may be accepted as
+    /// media: a pair is selected and the sender has passed a connectivity check
+    /// (see [`Agent::is_authenticated_remote`]).
     ///
     /// This runs for every media packet, so it is two indexed reads and a store: no lookup, no
     /// allocation. Only the selected remote candidate's own address counts, so a packet from
@@ -1940,21 +2025,21 @@ impl Agent {
     pub fn record_media_on_selected_pair(&mut self, now: Instant, remote_addr: SocketAddr) -> bool {
         let Some(pair_index) = self.selected_pair else {
             // Restarting: the path in use is the one retained from before the restart.
-            return match &mut self.retained_pair {
-                Some((_, remote)) => {
-                    if remote.addr() == remote_addr {
-                        remote.set_last_received(now);
-                    }
-                    true
-                }
-                None => false,
+            let Some((_, remote)) = &mut self.retained_pair else {
+                return false;
             };
+            if remote.addr() == remote_addr {
+                remote.set_last_received(now);
+                return true;
+            }
+            return self.is_authenticated_remote(remote_addr);
         };
         let remote = &mut self.remote_candidates[self.candidate_pairs[pair_index].remote_index];
         if remote.addr() == remote_addr {
             remote.set_last_received(now);
+            return true;
         }
-        true
+        self.is_authenticated_remote(remote_addr)
     }
 
     pub(crate) fn send_stun(

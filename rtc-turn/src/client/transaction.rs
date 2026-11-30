@@ -17,21 +17,18 @@ const MAX_RTX_COUNT: u16 = 7; // total 7 requests (Rc)
 /// this is how long the client waits for its answer.
 const RELIABLE_TRANSACTION_TIMEOUT: Duration = Duration::from_millis(39_500);
 
-/// The id the authenticated retry of an Allocate uses: the anonymous request's, one on.
-///
-/// [`Client::allocate`](crate::client::Client::allocate) hands this one to its caller,
-/// because the anonymous request is answered with 401 and it is the retry that carries the
-/// allocation. Everything the caller is told about that allocation names it.
-pub(crate) fn authenticated_allocate_id(attempt: TransactionId) -> TransactionId {
-    let mut tid = attempt;
-    tid.0[TRANSACTION_ID_SIZE - 1] = tid.0[TRANSACTION_ID_SIZE - 1].wrapping_add(1);
-    tid
-}
-
 pub(crate) enum TransactionType {
     BindingRequest,
+    /// The anonymous Allocate, under the id [`Client::allocate`](crate::client::Client::allocate)
+    /// hands its caller.
     AllocateAttempt,
-    AllocateRequest(TextAttribute),
+    /// The authenticated retry after a 401. It is a new transaction under a fresh id (RFC 8489
+    /// §6), so it remembers which allocation it belongs to: `allocation` is the id `allocate()`
+    /// returned, and every event about this request names it, not the id on the wire.
+    AllocateRequest {
+        nonce: TextAttribute,
+        allocation: TransactionId,
+    },
     CreatePermissionRequest(RelayedAddr, Option<SocketAddr>),
     RefreshRequest(RelayedAddr),
     ChannelBindRequest(RelayedAddr, SocketAddr),
@@ -39,6 +36,23 @@ pub(crate) enum TransactionType {
     ConnectRequest(RelayedAddr, SocketAddr),
     /// A `ConnectionBind` for this connection id, on the allocation at this relayed address.
     ConnectionBindRequest(RelayedAddr, u32),
+}
+
+impl TransactionType {
+    /// The method of the request, which its response has to have too.
+    pub(crate) fn method(&self) -> Method {
+        match self {
+            TransactionType::BindingRequest => METHOD_BINDING,
+            TransactionType::AllocateAttempt | TransactionType::AllocateRequest { .. } => {
+                METHOD_ALLOCATE
+            }
+            TransactionType::CreatePermissionRequest(..) => METHOD_CREATE_PERMISSION,
+            TransactionType::RefreshRequest(_) => METHOD_REFRESH,
+            TransactionType::ChannelBindRequest(..) => METHOD_CHANNEL_BIND,
+            TransactionType::ConnectRequest(..) => METHOD_CONNECT,
+            TransactionType::ConnectionBindRequest(..) => METHOD_CONNECTION_BIND,
+        }
+    }
 }
 
 // TransactionConfig is a set of config params used by NewTransaction
@@ -52,6 +66,8 @@ pub(crate) struct TransactionConfig {
     pub(crate) peer_addr: SocketAddr,
     pub(crate) transport_protocol: TransportProtocol,
     pub(crate) interval: u64,
+    /// The key the request was signed with, if it was.
+    pub(crate) integrity_key: Option<Vec<u8>>,
 }
 
 // Transaction represents a transaction
@@ -66,6 +82,9 @@ pub(crate) struct Transaction {
     pub(crate) interval: u64,
     pub(crate) timeout: Instant,
     pub(crate) transmits: VecDeque<TransportMessage<BytesMut>>,
+    /// The key the request was signed with, if it was. Kept for each request, as the credentials
+    /// may be replaced before it is answered.
+    pub(crate) integrity_key: Option<Vec<u8>>,
 }
 
 impl Transaction {
@@ -86,6 +105,7 @@ impl Transaction {
                 config.now.add(Duration::from_millis(config.interval))
             },
             transmits: VecDeque::new(),
+            integrity_key: config.integrity_key,
         }
     }
 
@@ -156,6 +176,12 @@ fn is_reliable(transport_protocol: TransportProtocol) -> bool {
     transport_protocol != TransportProtocol::UDP
 }
 
+/// Whether two transport addresses are the same, also if one is an IPv4-mapped IPv6 address, as a
+/// dual-stack socket reports it.
+pub(crate) fn same_addr(a: SocketAddr, b: SocketAddr) -> bool {
+    a.port() == b.port() && a.ip().to_canonical() == b.ip().to_canonical()
+}
+
 // TransactionMap is a thread-safe transaction map
 #[derive(Default)]
 pub(crate) struct TransactionMap {
@@ -197,15 +223,11 @@ impl TransactionMap {
 
         for key in keys {
             let exhausted = self.tr_map.remove(&key);
-            // An Allocate nobody answers is the one case where the request on the wire and
-            // the allocation its caller knows have different ids.
-            let timed_out = if matches!(
-                exhausted.as_ref().map(|tr| &tr.transaction_type),
-                Some(TransactionType::AllocateAttempt)
-            ) {
-                authenticated_allocate_id(key)
-            } else {
-                key
+            // The authenticated Allocate retry is the one request whose caller knows it by
+            // another id than the one on the wire.
+            let timed_out = match exhausted.as_ref().map(|tr| &tr.transaction_type) {
+                Some(TransactionType::AllocateRequest { allocation, .. }) => *allocation,
+                _ => key,
             };
             self.events.push_back(Event::TransactionTimeout(timed_out));
         }
@@ -233,6 +255,11 @@ impl TransactionMap {
     // Find looks up a transaction by its key
     pub(crate) fn find(&self, tid: &TransactionId) -> Option<&Transaction> {
         self.tr_map.get(tid)
+    }
+
+    /// Whether a request to `addr` is waiting for its response.
+    pub(crate) fn is_waiting_for(&self, addr: SocketAddr) -> bool {
+        self.tr_map.values().any(|tr| same_addr(tr.peer_addr, addr))
     }
 
     pub(crate) fn get(&mut self, tid: &TransactionId) -> Option<&mut Transaction> {

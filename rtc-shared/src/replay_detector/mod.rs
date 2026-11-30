@@ -134,6 +134,18 @@ impl WrappedSlidingWindowDetector {
             init: false,
         }
     }
+
+    /// Where the head of the window is, or will be if `seq` is the first to be accepted: one
+    /// before it.
+    fn head_before(&self, seq: u64) -> u64 {
+        if self.init {
+            self.latest_seq
+        } else if seq != 0 {
+            seq - 1
+        } else {
+            self.max_seq
+        }
+    }
 }
 
 impl ReplayDetector for WrappedSlidingWindowDetector {
@@ -144,16 +156,9 @@ impl ReplayDetector for WrappedSlidingWindowDetector {
             // Exceeded upper limit.
             return false;
         }
-        if !self.init {
-            if seq != 0 {
-                self.latest_seq = seq - 1;
-            } else {
-                self.latest_seq = self.max_seq;
-            }
-            self.init = true;
-        }
 
-        let mut diff = self.latest_seq as i64 - seq as i64;
+        // The window is only positioned by accept: seq is not authenticated yet.
+        let mut diff = self.head_before(seq) as i64 - seq as i64;
         // Wrap the number.
         if diff > self.max_seq as i64 / 2 {
             diff -= (self.max_seq + 1) as i64;
@@ -179,6 +184,8 @@ impl ReplayDetector for WrappedSlidingWindowDetector {
         if !self.accepted {
             return false;
         }
+        self.latest_seq = self.head_before(self.seq);
+        self.init = true;
 
         let mut diff = self.latest_seq as i64 - self.seq as i64;
         // Wrap the number.

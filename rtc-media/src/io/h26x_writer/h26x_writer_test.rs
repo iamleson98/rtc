@@ -301,3 +301,34 @@ fn test_h265_writer_write_rtp() {
 
     writer.close().expect("close");
 }
+
+const H265_FU_START: u8 = 0x80;
+const H265_FU_END: u8 = 0x40;
+
+/// An H.265 fragmentation unit of an IDR slice.
+fn h265_fu(flags: u8, data: &[u8]) -> Packet {
+    Packet {
+        payload: [&[0x62, 0x01, flags | 19], data].concat().into(),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn test_h26x_writer_h265_fragments_are_bounded() {
+    let mut writer = H26xWriter::new(Vec::<u8>::new(), true);
+    let chunk = vec![0xaa; 60_000];
+    writer.write_rtp(&h265_fu(H265_FU_START, &chunk)).unwrap();
+    let mut errors = 0;
+    for _ in 0..3 * MAX_REASSEMBLED_UNIT_SIZE / chunk.len() {
+        errors += usize::from(writer.write_rtp(&h265_fu(0, &chunk)).is_err());
+        assert!(writer.buffer.len() <= MAX_REASSEMBLED_UNIT_SIZE);
+    }
+    assert_eq!(errors, 1);
+    writer.write_rtp(&h265_fu(H265_FU_END, &chunk)).unwrap();
+    assert!(writer.writer.is_empty());
+
+    // The next NAL unit is written.
+    writer.write_rtp(&h265_fu(H265_FU_START, &[1])).unwrap();
+    writer.write_rtp(&h265_fu(H265_FU_END, &[2])).unwrap();
+    assert_eq!(writer.writer, [0, 0, 0, 1, 19 << 1, 1, 1, 2]);
+}
