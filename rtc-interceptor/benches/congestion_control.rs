@@ -210,6 +210,7 @@ fn run(
                         departure: departures[index],
                         arrival: arrival.at.map(|at| at.duration_since(epoch)),
                         ecn: rtcp::transport_feedbacks::cc_feedback_report::Ecn::default(),
+                        probe: None,
                     }
                 })
                 .collect();

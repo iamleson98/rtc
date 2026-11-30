@@ -1,3 +1,4 @@
+use crate::probe::{ProbeInfo, ProbeRequest};
 use shared::TransportMessage;
 use std::any::Any;
 use std::sync::Arc;
@@ -109,6 +110,25 @@ pub enum Attribute {
         rtt: Duration,
     },
 
+    /// Congestion control asks the pacer to send a probe: a short burst at the given rate.
+    ///
+    /// Rides inbound, on the feedback packet whose arrival prompted it or on an empty RTCP carrier
+    /// when a timer did. A probe is connection state like a bitrate, and travels the same way.
+    ProbeRequested(ProbeRequest),
+
+    /// The probe cluster this outbound packet was sent in.
+    ///
+    /// Attached by the pacer, read by congestion control, which records it so the feedback for the
+    /// packet can be measured as part of its cluster.
+    Probe(ProbeInfo),
+
+    /// Padding the application's [`PaddingSource`](crate::PaddingSource) supplied, not media.
+    ///
+    /// Still new bytes on the wire, so it is recorded and acknowledged like any other packet; it
+    /// is told apart so that it does not count as media the application chose to send, which is
+    /// what decides whether the sender is application-limited.
+    Padding,
+
     /// Anything an application defines, so this enum is never a bottleneck on it.
     ///
     /// `Arc` rather than `Box` so an attributed packet stays cheap to clone — the NACK responder
@@ -130,6 +150,11 @@ impl std::fmt::Debug for Attribute {
             Self::RoundTripTime { rtt } => {
                 f.debug_struct("RoundTripTime").field("rtt", rtt).finish()
             }
+            Self::ProbeRequested(request) => {
+                f.debug_tuple("ProbeRequested").field(request).finish()
+            }
+            Self::Probe(info) => f.debug_tuple("Probe").field(info).finish(),
+            Self::Padding => f.write_str("Padding"),
             // The payload is `dyn Any`, which is not `Debug`.
             Self::Custom(_) => f.write_str("Custom(..)"),
         }

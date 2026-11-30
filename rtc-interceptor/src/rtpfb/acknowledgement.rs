@@ -1,5 +1,6 @@
 //! What a feedback report says happened to one packet.
 
+use crate::probe::ProbeInfo;
 use rtcp::transport_feedbacks::cc_feedback_report::Ecn;
 use std::time::{Duration, Instant};
 
@@ -79,6 +80,8 @@ pub struct PacketReport {
     pub arrival: Option<Duration>,
     /// The ECN marking the receiver observed.
     pub ecn: Ecn,
+    /// The probe cluster the packet was sent in, if it was part of one.
+    pub probe: Option<ProbeInfo>,
 }
 
 /// A batch of packet reports, with the round trip time they imply.

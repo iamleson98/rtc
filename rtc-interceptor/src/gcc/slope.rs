@@ -87,6 +87,7 @@ mod tests {
             departure,
             arrival: Some(Duration::from_millis(arrival_ms)),
             ecn: Ecn::default(),
+            probe: None,
         }
     }
 

@@ -78,6 +78,18 @@ impl PathProfile {
         }
     }
 
+    /// A fast, clean, long-haul link: 20 Mb/s with an 80 ms round trip and a deep queue. Whatever
+    /// a sender offers is delivered on time, so a sender that offers little is limited by the
+    /// application, not by the path.
+    pub fn fast_link() -> Self {
+        Self {
+            propagation: Duration::from_millis(40),
+            capacity_bits_per_second: 20_000_000.0,
+            queue_capacity_bits: 20_000_000.0,
+            drop_one_in: None,
+        }
+    }
+
     /// Ample capacity but a badly lossy link: **loss without queueing**, the wireless shape.
     ///
     /// One in five, not one in twenty. GCC deliberately ignores loss between 2% and 10% — a few per
@@ -316,6 +328,77 @@ pub fn twcc_feedback_for(
         base_sequence_number: base,
         packet_status_count: arrivals.len() as u16,
         reference_time: (now.saturating_duration_since(epoch).as_millis() / 64) as u32,
+        fb_pkt_count: 0,
+        packet_chunks,
+        recv_deltas,
+    };
+
+    Some(TaggedPacket {
+        now,
+        transport: TransportContext::default(),
+        message: AttributedPacket::new(Packet::Rtcp(vec![Box::new(feedback)])),
+    })
+}
+
+/// TWCC feedback on one continuous receiver clock, for a run in which arrivals are compared
+/// *across* reports.
+///
+/// [`twcc_feedback_for`] stamps each report relative to the instant it was written, which is enough
+/// when only the order of arrivals matters. A probe cluster is read from its arrivals' spacing, and
+/// its packets can be split across two reports, so here the reference time is the 64 ms tick the
+/// first arrival falls in, counted from `epoch`, and every delta is measured from the running,
+/// already-quantised arrival so rounding does not accumulate. Deltas over 63.75 ms go as large
+/// deltas, as a real receiver sends them.
+pub fn twcc_feedback_on_clock(
+    now: Instant,
+    epoch: Instant,
+    media_ssrc: u32,
+    arrivals: &[Arrival],
+) -> Option<TaggedPacket> {
+    use rtcp::transport_feedbacks::transport_layer_cc::{
+        PacketStatusChunk, RecvDelta, RunLengthChunk, StatusChunkTypeTcc, SymbolTypeTcc,
+        TransportLayerCc,
+    };
+
+    let base = arrivals.first()?.twcc_sequence_number;
+    let first = arrivals.iter().find_map(|arrival| arrival.at)?;
+    let reference_ticks = (first.saturating_duration_since(epoch).as_micros() / 64_000) as u32;
+    let mut running = Duration::from_millis(64) * reference_ticks;
+
+    let mut packet_chunks = Vec::new();
+    let mut recv_deltas = Vec::new();
+    for arrival in arrivals {
+        let symbol = match arrival.at {
+            Some(at) => {
+                let target = at.saturating_duration_since(epoch);
+                let ticks = (target.as_micros() as i64 - running.as_micros() as i64 + 125) / 250;
+                running = Duration::from_micros((running.as_micros() as i64 + ticks * 250) as u64);
+                let symbol = if (0..=255).contains(&ticks) {
+                    SymbolTypeTcc::PacketReceivedSmallDelta
+                } else {
+                    SymbolTypeTcc::PacketReceivedLargeDelta
+                };
+                recv_deltas.push(RecvDelta {
+                    type_tcc_packet: symbol,
+                    delta: ticks * 250,
+                });
+                symbol
+            }
+            None => SymbolTypeTcc::PacketNotReceived,
+        };
+        packet_chunks.push(PacketStatusChunk::RunLengthChunk(RunLengthChunk {
+            type_tcc: StatusChunkTypeTcc::RunLengthChunk,
+            packet_status_symbol: symbol,
+            run_length: 1,
+        }));
+    }
+
+    let feedback = TransportLayerCc {
+        sender_ssrc: 0,
+        media_ssrc,
+        base_sequence_number: base,
+        packet_status_count: arrivals.len() as u16,
+        reference_time: reference_ticks,
         fb_pkt_count: 0,
         packet_chunks,
         recv_deltas,

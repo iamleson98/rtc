@@ -1,13 +1,17 @@
 //! `Gcc`: the delay half and the loss half, combined.
 
+use super::acked::AckedBitrateEstimator;
+use super::alr::AlrDetector;
 use super::loss::LossController;
-use super::overuse::OveruseDetector;
-use super::rate_calc::RateCalculator;
+use super::overuse::{OveruseDetector, Usage};
+use super::probe_controller::ProbeController;
+use super::probe_estimator::ProbeBitrateEstimator;
 use super::rate_control::RateController;
 use super::slope::SlopeEstimator;
 use crate::cc::estimator::{BandwidthEstimator, EstimatorStats};
+use crate::probe::ProbeRequest;
 use crate::rtpfb::acknowledgement::PacketReport;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// Rate to start from when nothing is known yet.
 pub const DEFAULT_INITIAL_BITRATE: f64 = 300_000.0;
@@ -21,13 +25,29 @@ pub const DEFAULT_MAX_BITRATE: f64 = 100_000_000.0;
 /// # The two halves
 ///
 /// ```text
-/// reports ─┬─▶ SlopeEstimator ─▶ OveruseDetector ─▶ RateController ─┐
-///          │   group, filter      usage + adaptive   AIMD           ├─▶ min ─▶ target
-///          │                      threshold                         │
-///          ├─▶ RateCalculator ────────────────────────────────────▶─┘
-///          │   what is actually arriving
-///          └─▶ LossController ────────────────────────────────────▶─┘
+/// reports ─┬─▶ SlopeEstimator ─▶ OveruseDetector ─▶ RateController ─┬─▶ min ─▶ target
+///          │                                            ▲   ▲       │
+///          ├─▶ AckedBitrateEstimator ───────────────────┘   │       │
+///          │   what is actually arriving                    │       │
+///          ├─▶ ProbeBitrateEstimator ── a probe's result ───┘       │
+///          └─▶ LossController ◀── the delay target ─────────────────┘
 /// ```
+///
+/// The delay half never raises its target above 1.5 × the acknowledged rate plus 10 kb/s, so a
+/// sender that offers little is not told it may send a great deal on the strength of a quiet queue.
+/// The loss half never goes above the delay half.
+///
+/// # Probing
+///
+/// A sender that offers little never queues anything, so nothing it sees says the path could carry
+/// more. Left to itself the estimate sits where the sender's own rate put it. So `Gcc` also decides
+/// when to probe — see [`ProbeController`] — and reads the result: a cluster that arrives as it
+/// left shows the path carries that rate, and the delay half takes it as the estimate at once
+/// instead of climbing there. The loss half is moved with it, or it would hold the estimate at the
+/// rate the last second's lowest target allows.
+///
+/// It sends none itself. The requests come out of [`poll_probe`](BandwidthEstimator::poll_probe)
+/// and reach the pacer, which sends them if it has padding to send.
 ///
 /// The two are combined by **`min`**: whichever signal is more pessimistic wins. A path can be
 /// congested in either way independently — a deep buffer queues without losing, a shallow or lossy
@@ -48,9 +68,20 @@ pub const DEFAULT_MAX_BITRATE: f64 = 100_000_000.0;
 pub struct Gcc {
     slope: SlopeEstimator,
     detector: OveruseDetector,
-    rate: RateCalculator,
+    acked: AckedBitrateEstimator,
+    /// The round trip implied by the latest feedback.
+    rtt: Option<Duration>,
     delay_control: RateController,
     loss_control: LossController,
+    alr: AlrDetector,
+    probe_estimator: ProbeBitrateEstimator,
+    probe_controller: ProbeController,
+    /// When the application-limited region the probe controller was last told of began.
+    alr_reported: Option<Instant>,
+    /// The usage the detector last reported, to see overuse end.
+    last_usage: Usage,
+    /// The latest instant any call carried, which a probe decided on outside a call is dated by.
+    last_now: Option<Instant>,
     min: f64,
     max: f64,
     target: f64,
@@ -70,12 +101,21 @@ impl Gcc {
     /// An estimator starting at `initial`, held within `min..=max`.
     pub fn new(initial: f64, min: f64, max: f64) -> Self {
         let initial = initial.clamp(min, max);
+        let mut alr = AlrDetector::new();
+        alr.set_estimated_bitrate(initial);
         Self {
             slope: SlopeEstimator::new(),
             detector: OveruseDetector::new(),
-            rate: RateCalculator::default(),
+            acked: AckedBitrateEstimator::new(),
+            rtt: None,
             delay_control: RateController::new(initial, min, max),
             loss_control: LossController::new(initial, min, max),
+            alr,
+            probe_estimator: ProbeBitrateEstimator::new(),
+            probe_controller: ProbeController::new(initial, max),
+            alr_reported: None,
+            last_usage: Usage::Normal,
+            last_now: None,
             min,
             max,
             target: initial,
@@ -91,6 +131,43 @@ impl Gcc {
     pub fn loss_based_bitrate(&self) -> f64 {
         self.loss_control.target()
     }
+
+    /// Whether the sender is offering markedly less than the estimate, which is when probing is
+    /// worth its cost.
+    pub fn in_alr(&self) -> bool {
+        self.alr.in_alr()
+    }
+
+    /// Probe every five seconds, at twice the estimate, for as long as the sender is
+    /// application-limited. Off by default.
+    ///
+    /// Without it the estimate of a sender that stays small is only ever raised by the probes at
+    /// the start and by what the application says it needs.
+    pub fn set_alr_probing(&mut self, enable: bool) {
+        self.probe_controller.enable_periodic_alr_probing(enable);
+    }
+
+    /// What the application will send if the path allows, in bits per second: the sum of what
+    /// its encoders could produce.
+    ///
+    /// If it is more than the estimate while the sender is application-limited, probes follow at
+    /// that rate and at twice it. It also sets how high any probe goes — twice this — in place of
+    /// the default 5 Mb/s ceiling. `0` takes it back.
+    pub fn set_max_allocated_bitrate(&mut self, bits_per_second: f64, now: Instant) {
+        self.probe_controller
+            .set_max_allocated_bitrate(bits_per_second, now);
+    }
+
+    /// Tell the probe controller where the application-limited region stands after bytes were
+    /// sent.
+    fn sync_alr(&mut self, now: Instant) {
+        let start = self.alr.alr_start();
+        if self.alr_reported.is_some() && start.is_none() {
+            self.probe_controller.set_alr_ended(now);
+        }
+        self.probe_controller.set_alr_start(start);
+        self.alr_reported = start;
+    }
 }
 
 impl BandwidthEstimator for Gcc {
@@ -98,27 +175,96 @@ impl BandwidthEstimator for Gcc {
         if reports.is_empty() {
             return;
         }
+        self.last_now = Some(now);
 
         // Delay: group, filter, detect, control.
         let mut usage = self.detector.usage();
+        let mut newest_departure = None;
         for report in reports {
             if report.arrived {
-                self.rate.add(now, report.size);
+                if let Some(arrival) = report.arrival {
+                    self.acked.update(arrival, report.size);
+                }
+                self.probe_estimator.on_report(report);
+                newest_departure = Some(report.departure);
             }
             if let Some(trend) = self.slope.accumulate(report) {
                 usage = self.detector.update(trend.at, trend.estimate_ms);
             }
         }
 
-        let received = self.rate.rate_bits_per_second(now);
-        let delay_target = self.delay_control.update(now, usage, received);
+        // The newest packet acknowledged is the one with the least feedback delay in its age, so
+        // its age is the closest a report gets to a round trip.
+        if let Some(departure) = newest_departure {
+            let rtt = now.saturating_duration_since(departure);
+            self.rtt = Some(rtt);
+            self.delay_control.set_rtt(rtt);
+        }
 
-        // Loss: a fraction over this batch.
+        // A probe that shows what the path carries replaces the delay half's estimate outright,
+        // unless the queue is growing, when the path is plainly carrying less than was sent. The
+        // loss half is moved with it, or it would hold the estimate to what the last second's
+        // lowest target allows.
+        let delay_target = match self.probe_estimator.take_estimate() {
+            Some(probe) if usage != Usage::Over => {
+                self.delay_control.set_estimate(probe, now);
+                self.loss_control.set_send_bitrate(probe);
+                self.delay_control.target()
+            }
+            _ => self.delay_control.update(now, usage, self.acked.bitrate()),
+        };
+
+        // Loss: a fraction over this batch, which may not go above the delay half.
         let lost = reports.iter().filter(|report| !report.arrived).count();
-        let loss_target = self.loss_control.update(now, lost, reports.len());
+        let loss_target = self.loss_control.update(
+            now,
+            lost,
+            reports.len(),
+            delay_target,
+            self.rtt.unwrap_or_default(),
+        );
 
         // Whichever half is more pessimistic wins, clamped once (D3).
         self.target = delay_target.min(loss_target).clamp(self.min, self.max);
+
+        self.alr.set_estimated_bitrate(self.target);
+        self.probe_controller
+            .set_estimated_bitrate(self.target, now);
+        // The queue has drained since the estimate was cut: if the sender was not the cause,
+        // what it fell from may be available again.
+        if self.last_usage == Usage::Over && usage != Usage::Over {
+            self.probe_controller.set_alr_start(self.alr.alr_start());
+            self.probe_controller.request_probe(now);
+        }
+        self.last_usage = usage;
+    }
+
+    fn on_packet_sent(&mut self, now: Instant, size: usize, padding: bool) {
+        self.last_now = Some(now);
+        // The first packet out shows the transport is writable.
+        self.probe_controller.on_network_available(now);
+        if !padding {
+            self.alr.on_bytes_sent(size, now);
+            self.sync_alr(now);
+        }
+    }
+
+    fn poll_probe(&mut self) -> Option<ProbeRequest> {
+        self.probe_controller.poll_request()
+    }
+
+    fn handle_timeout(&mut self, now: Instant) {
+        self.last_now = Some(now);
+        self.probe_controller.handle_timeout(now);
+    }
+
+    /// Now, if a probe has been decided on and not taken; otherwise whatever the probe controller
+    /// is waiting for.
+    fn poll_timeout(&self) -> Option<Instant> {
+        if self.probe_controller.has_request() {
+            return self.last_now;
+        }
+        self.probe_controller.poll_timeout()
     }
 
     fn target_bitrate(&self) -> f64 {
@@ -129,8 +275,9 @@ impl BandwidthEstimator for Gcc {
         EstimatorStats {
             delay_based_bitrate: Some(self.delay_control.target()),
             loss_based_bitrate: Some(self.loss_control.target()),
-            packet_loss: self.loss_control.average_loss(),
-            round_trip_time: None,
+            acknowledged_bitrate: self.acked.bitrate(),
+            packet_loss: self.loss_control.loss(),
+            round_trip_time: self.rtt,
         }
     }
 }
@@ -153,6 +300,7 @@ mod tests {
             departure,
             arrival: arrival_ms.map(Duration::from_millis),
             ecn: Ecn::default(),
+            probe: None,
         }
     }
 
@@ -229,13 +377,100 @@ mod tests {
         }
     }
 
+    /// The first packet out is the first evidence the transport is writable, so it is what starts
+    /// the probing: 3 × and 6 × the starting rate, taken one at a time.
+    #[test]
+    fn the_first_packet_sent_asks_for_the_initial_probes() {
+        let epoch = Instant::now();
+        let mut gcc = Gcc::default();
+        assert_eq!(None, gcc.poll_probe());
+        assert_eq!(None, gcc.poll_timeout());
+
+        gcc.on_packet_sent(epoch, 1_200, false);
+        assert_eq!(
+            Some(epoch),
+            gcc.poll_timeout(),
+            "a probe is waiting to be taken"
+        );
+        let first = gcc.poll_probe().expect("a first probe");
+        let second = gcc.poll_probe().expect("a second probe");
+        assert_eq!(None, gcc.poll_probe());
+        assert_eq!(3.0 * DEFAULT_INITIAL_BITRATE, first.bits_per_second);
+        assert_eq!(6.0 * DEFAULT_INITIAL_BITRATE, second.bits_per_second);
+
+        gcc.on_packet_sent(epoch + Duration::from_millis(10), 1_200, false);
+        assert_eq!(None, gcc.poll_probe(), "the start is probed once");
+    }
+
+    /// Ten packets of a cluster, sent 1 ms apart and received 1 ms apart: 8 Mb/s.
+    fn cluster(epoch: Instant, id: u32, arrival_ms: u64) -> Vec<PacketReport> {
+        (0..10u64)
+            .map(|index| {
+                let mut packet = report(
+                    id as u64 * 10 + index,
+                    epoch + Duration::from_millis(index),
+                    Some(arrival_ms + index),
+                );
+                packet.size = 1_000;
+                packet.probe = Some(crate::ProbeInfo {
+                    cluster_id: id,
+                    min_packets: 10,
+                    min_bytes: 10_000,
+                });
+                packet
+            })
+            .collect()
+    }
+
+    /// **A probe that shows what the path carries is the estimate**, not a hint the climb may
+    /// take or leave: the delay half and the loss half are both set to it.
+    #[test]
+    fn a_probe_result_becomes_the_target() {
+        let epoch = Instant::now();
+        let mut gcc = Gcc::default();
+
+        gcc.on_reports(epoch + Duration::from_millis(100), &cluster(epoch, 1, 50));
+
+        assert!(
+            (gcc.target_bitrate() - 8_000_000.0).abs() < 1.0,
+            "{}",
+            gcc.target_bitrate()
+        );
+        assert!((gcc.delay_based_bitrate() - 8_000_000.0).abs() < 1.0);
+        assert!((gcc.loss_based_bitrate() - 8_000_000.0).abs() < 1.0);
+    }
+
+    /// Packets that were not part of a cluster, or arrived late as a cluster, move nothing.
+    #[test]
+    fn a_cluster_that_did_not_arrive_changes_nothing() {
+        let epoch = Instant::now();
+        let mut gcc = Gcc::default();
+        let before = gcc.target_bitrate();
+
+        let lost: Vec<PacketReport> = cluster(epoch, 1, 50)
+            .into_iter()
+            .map(|mut packet| {
+                packet.arrived = false;
+                packet.arrival = None;
+                packet
+            })
+            .collect();
+        gcc.on_reports(epoch + Duration::from_millis(100), &lost);
+
+        assert!(gcc.target_bitrate() <= before, "{}", gcc.target_bitrate());
+    }
+
     /// The stats expose both halves, so an application can see *why* the target is where it is
     /// rather than only what it is.
     #[test]
     fn stats_report_both_halves() {
         let epoch = Instant::now();
         let mut gcc = Gcc::default();
-        gcc.on_reports(epoch, &[report(0, epoch, Some(20)), report(1, epoch, None)]);
+        // Enough packets that a loss fraction can be worked out.
+        let reports: Vec<PacketReport> = (0..20)
+            .map(|id| report(id, epoch, (id % 2 == 0).then_some(20 + id)))
+            .collect();
+        gcc.on_reports(epoch + Duration::from_millis(100), &reports);
 
         let stats = gcc.stats();
         assert!(stats.delay_based_bitrate.is_some());
