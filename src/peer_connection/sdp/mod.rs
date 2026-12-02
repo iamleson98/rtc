@@ -535,13 +535,13 @@ pub(crate) fn add_candidates_to_media_descriptions(
         m.with_value_attribute("candidate".to_owned(), marshaled)
     };
 
+    // Only the RTP component (1). RTCP shares its port (RFC 5761: every media section carries
+    // a=rtcp-mux and the ICE agent runs component 1 alone), so a component 2 candidate would name
+    // a channel nothing listens on. Browsers require the multiplexing and never use one, and
+    // libwebrtc offers none.
     for c in candidates {
         let mut candidate = c.to_ice()?;
-
         candidate.set_component(1);
-        m = append_candidate_if_new(&candidate, m);
-
-        candidate.set_component(2);
         m = append_candidate_if_new(&candidate, m);
     }
 
@@ -1690,4 +1690,49 @@ pub(crate) fn has_ice_trickle_option(desc: &SessionDescription) -> bool {
     }
 
     false
+}
+
+#[cfg(test)]
+mod candidate_lines_tests {
+    use super::*;
+    use crate::peer_connection::transport::{CandidateConfig, CandidateHostConfig};
+
+    fn host(network: &str, port: u16) -> RTCIceCandidate {
+        let c = CandidateHostConfig {
+            base_config: CandidateConfig {
+                network: network.to_owned(),
+                address: "203.0.113.9".to_owned(),
+                port,
+                component: 1,
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+        .new_candidate_host()
+        .unwrap();
+        RTCIceCandidate::from(&c)
+    }
+
+    #[test]
+    fn each_candidate_is_written_once_for_the_rtp_component() {
+        let m = MediaDescription::new_jsep_media_description("audio".to_owned(), vec![]);
+        let m = add_candidates_to_media_descriptions(
+            &[host("udp", 8443), host("tcp", 8443)],
+            m,
+            RTCIceGatheringState::Complete,
+        )
+        .unwrap();
+        let lines: Vec<String> = m
+            .attributes
+            .iter()
+            .filter(|a| a.key == "candidate")
+            .filter_map(|a| a.value.as_ref().map(|v| v.to_string()))
+            .collect();
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        for line in lines {
+            let fields: Vec<&str> = line.split(' ').collect();
+            assert_eq!(fields[1], "1", "component of {line}");
+        }
+        assert!(m.attributes.iter().any(|a| a.key == "end-of-candidates"));
+    }
 }
