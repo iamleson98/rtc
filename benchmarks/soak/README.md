@@ -372,7 +372,9 @@ end; a run's `recv` samples end at its first one, since what follows is the less
 `churn` (cumulative `made=N connected=N failed=N` of the extra connections) and `attack-unsupported`,
 with a `detail` string
 and, from the lesson harness, the `group` of the participant (default `impaired`). `wrap` lines read
-`send|recv audio|video seq|ts wrap`. The report counts these `error` details: `the SFU closed the
+`send|recv audio|video seq|ts wrap`. `freeze` lines (from the two peers) are written when a video
+freeze ends: `rendered <ms>` for the rendered-frame count, `arrival <ms>` for the marker-arrival count,
+`<ms>` being the interval that ended it (for the length of each freeze; the report does not read them). The report counts these `error` details: `the SFU closed the
 session`, `the signaling connection closed`, and the rest as lost seats (`the media path stayed
 down`, `the call did not connect in time`); `ice_state` `ice:disconnected` and `ice:failed`; a
 `rejoin` carries `downtime_ms` and `attempts`. A participant that takes its seat back after a loss

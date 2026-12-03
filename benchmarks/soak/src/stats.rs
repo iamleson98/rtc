@@ -150,10 +150,13 @@ impl FreezeTrack {
         gap >= (3.0 * avg).max(avg + FREEZE_MIN_EXTRA_MS)
     }
 
-    fn frame_done(&mut self, now: Instant) {
+    /// Counts one frame; returns the interval it ended when that interval was a freeze.
+    fn frame_done(&mut self, now: Instant) -> Option<f64> {
+        let mut froze = None;
         if let Some(prev) = self.last_frame {
             let iv = now.duration_since(prev).as_secs_f64() * 1000.0;
             if self.is_freeze(iv) {
+                froze = Some(iv);
                 if !self.open_freeze {
                     self.freezes += 1;
                 }
@@ -167,6 +170,7 @@ impl FreezeTrack {
         self.open_added = 0.0;
         self.open_freeze = false;
         self.last_frame = Some(now);
+        froze
     }
 
     /// Closes the gap still open at `now`.
@@ -298,14 +302,16 @@ impl RecvStats {
         } else {
             if marker {
                 self.arrival_frames += 1;
-                if newest {
-                    self.arrival.frame_done(now);
+                if newest && let Some(ms) = self.arrival.frame_done(now) {
+                    log.event("freeze", &format!("arrival {}", ms as u64));
                 }
             }
             let out = self.render.on_packet(now, seq, ts, marker, payload);
             if out.rendered {
                 self.frames += 1;
-                self.rendered.frame_done(now);
+                if let Some(ms) = self.rendered.frame_done(now) {
+                    log.event("freeze", &format!("rendered {}", ms as u64));
+                }
             }
             pli = out.key_request;
         }

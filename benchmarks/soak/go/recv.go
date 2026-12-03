@@ -77,10 +77,12 @@ func (r *freezeTrack) isFreeze(gap float64) bool {
 	return gap >= math.Max(3*avg, avg+freezeMinExtraMs)
 }
 
-func (r *freezeTrack) frameDone(now time.Time) {
+// frameDone counts one frame; it returns the interval it ended when that interval was a freeze, else 0.
+func (r *freezeTrack) frameDone(now time.Time) (froze float64) {
 	if !r.lastFrame.IsZero() {
 		iv := now.Sub(r.lastFrame).Seconds() * 1000
 		if r.isFreeze(iv) {
+			froze = iv
 			if !r.openFreeze {
 				r.freezes++
 			}
@@ -93,6 +95,7 @@ func (r *freezeTrack) frameDone(now time.Time) {
 	}
 	r.openAdded, r.openFreeze = 0, false
 	r.lastFrame = now
+	return froze
 }
 
 // closeOpen closes the gap still open at now.
@@ -152,13 +155,17 @@ func (r *recvStats) onPacket(now time.Time, seq uint16, ts uint32, marker bool, 
 		if marker {
 			r.arrivalFrames++
 			if newest {
-				r.arrival.frameDone(now)
+				if ms := r.arrival.frameDone(now); ms > 0 && r.log != nil {
+					r.log.event("freeze", fmt.Sprintf("arrival %d", int64(ms)))
+				}
 			}
 		}
 		rendered, key := r.render.onPacket(now, seq, ts, marker, payload)
 		if rendered {
 			r.frames++
-			r.rendered.frameDone(now)
+			if ms := r.rendered.frameDone(now); ms > 0 && r.log != nil {
+				r.log.event("freeze", fmt.Sprintf("rendered %d", int64(ms)))
+			}
 		}
 		pli = key
 	}
