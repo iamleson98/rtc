@@ -285,7 +285,7 @@ pub use flexfec::draft03::encoder::FlexFec03Encoder;
 pub use flexfec::draft03::receiver::{FlexFec03ReceiveBuilder, FlexFec03ReceiveInterceptor};
 pub use flexfec::draft03::sender::{
     DEFAULT_NUM_FEC_PACKETS, DEFAULT_NUM_MEDIA_PACKETS, FlexFec03SendBuilder,
-    FlexFec03SendInterceptor,
+    FlexFec03SendInterceptor, FlexFecProtection, Protection,
 };
 pub use gcc::acked::AckedBitrateEstimator;
 pub use gcc::alr::AlrDetector;
