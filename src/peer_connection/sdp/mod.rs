@@ -632,6 +632,7 @@ pub(crate) struct AddTransceiverSdpParams {
     ignore_rid_pause_for_recv: bool,
     write_ssrc_attributes_for_simulcast: bool,
     is_answer: bool,
+    is_offer: bool,
 }
 
 impl RTCPeerConnection {
@@ -654,6 +655,7 @@ impl RTCPeerConnection {
             ignore_rid_pause_for_recv,
             write_ssrc_attributes_for_simulcast,
             is_answer,
+            is_offer,
         ) = (
             params.should_add_candidates,
             params.mid_value,
@@ -662,6 +664,7 @@ impl RTCPeerConnection {
             params.ignore_rid_pause_for_recv,
             params.write_ssrc_attributes_for_simulcast,
             params.is_answer,
+            params.is_offer,
         );
 
         let transceiver = &mut transceivers[media_section.transceiver_index];
@@ -677,7 +680,7 @@ impl RTCPeerConnection {
                 .with_property_attribute(ATTR_KEY_RTCPMUX.to_owned())
                 .with_property_attribute(ATTR_KEY_RTCPRSIZE.to_owned());
 
-        let codecs = transceiver.get_codecs(media_engine);
+        let codecs = transceiver.get_codecs(media_engine, is_offer);
         for codec in &codecs {
             let name = codec
                 .rtp_codec
@@ -1049,6 +1052,9 @@ pub(crate) struct PopulateSdpParams {
     pub(crate) cryptex_at_session_level: bool,
     /// Whether this is an answer, whose directions answer the remote offer's.
     pub(crate) is_answer: bool,
+    /// Whether this is an offer, whose new sections may list formats the remote has not named yet
+    /// (see `MediaEngine::get_codecs_by_kind_for`).
+    pub(crate) is_offer: bool,
 }
 
 impl RTCPeerConnection {
@@ -1156,6 +1162,7 @@ impl RTCPeerConnection {
                     ignore_rid_pause_for_recv: params.ignore_rid_pause_for_recv,
                     write_ssrc_attributes_for_simulcast: params.write_ssrc_attributes_for_simulcast,
                     is_answer: params.is_answer,
+                    is_offer: params.is_offer,
                 };
                 let (d1, should_add_id) = RTCPeerConnection::add_transceiver_sdp(
                     d,
