@@ -139,8 +139,10 @@ candidates. After connecting each peer runs `--minutes` and appends to `--out`; 
   keyframe every 4 s and on every PLI or FIR (the payload is synthetic, only the frame tag's
   keyframe bit is meaningful);
 * a data channel (negotiated, id 1) at 10 messages/s;
-* NACK retransmissions from the library's responder, using its default interceptors, and PLIs of
-  its own when a video track comes out of a freeze (at most one a second).
+* NACK retransmissions from the library's responder, using its default interceptors, and PLIs the way
+  a browser's decoder asks for keyframes (see the `recv` table: the first complete frame being a delta
+  frame, and the decodable-frame timeout of 1 s before the first decode and 3 s after, only while
+  packets keep arriving and no keyframe is arriving).
 
 RTP sequence numbers start 300 packets before 65536, and timestamps 20 s before 2^32 (90 kHz for
 video, 48 kHz for audio), so every run crosses every wrap early. Both sides log an `event` of kind
@@ -334,8 +336,9 @@ One JSON object per line. Every line has:
 |---|---|
 | `media` | `video` or `audio` |
 | `group` | `clean` (a path that is never impaired, e.g. a control participant) or `impaired` (on the netem path). Samples of a `clean` group count as clean in every phase |
-| `frames` | video: frames completed (marker packet received); audio: audio packets received |
-| `freezes`, `freeze_ms` | WebRTC stats freeze as Chrome counts it (`video_quality_observer2.cc`): an inter-frame interval at least max(3 x average, average + 150 ms), the average (rounded down to a millisecond) taken over the last 30 intervals with the interval itself and freeze intervals in it, and only once five are in; `freeze_ms` is the summed interval. A freeze still open at a report counts at once |
+| `frames` | video: frames rendered (see below); audio: audio packets received |
+| `freezes`, `freeze_ms` | video: WebRTC stats freeze as Chrome counts it over the rendered frames (`video_quality_observer2.cc`): an inter-frame interval at least max(3 x average, average + 150 ms), the average (rounded down to a millisecond) taken over the last 30 intervals with the interval itself and freeze intervals in it, and only once five are in; `freeze_ms` is the summed interval. A freeze still open at a report counts at once |
+| `arrival_frames`, `arrival_freezes`, `arrival_freeze_ms` | video only, optional: the same counts when a frame is taken to arrive with its marker packet (complete or not, decodable or not), the soak's earlier definition, kept for comparison and never gated. Logs from the rtcd harness have no arrival fields; the report shows n/a |
 | `packets` | RTP packets received (retransmissions included) |
 | `lost` | expected minus received, from extended sequence numbers; falls when a retransmission fills a gap |
 | `nack`, `pli` | NACKs and PLIs this receiver sent (library statistics; pion's NACK generator bypasses its own stats, so `pion` reads 0 NACKs) |
@@ -402,11 +405,23 @@ late-answer`; hostile media `rtp-jump ssrc-change pli-flood nack-flood bogus-rtc
 dc-flood dc-oversize`; junk `udp-junk stun-flood dtls-junk`; signaling `ws-storm dup-join unknown-call`;
 load `load-hold`. A server-side failure is an `event` with `what` `error` and id `sfu`.
 
+The video receivers rendered frames the way a browser does, in both peers with the same model
+(`src/render.rs`, `go/render.go`, vectors in `testdata/render_cases.json` that `cargo test` and
+`go test` both run). It follows libwebrtc (VideoReceiveStream2, RtpVideoStreamReceiver2, the VP8
+reference finder and the frame buffer, with Chrome's NACK history of 1000 ms): packets are stored by
+extended sequence number and a frame is complete once its first packet (VP8 descriptor S=1, PID=0)
+through its marker packet are all there; frames decode in order, and a keyframe decodes out of order
+past a gap; one or more frames decoding at a packet is one rendered frame (a late backlog shows its
+newest frame). Keyframe requests: at once when the first complete frame is not a keyframe, and when
+the decodable-frame timer (1 s while a keyframe is required, else 3 s, from the last decode or
+timeout) expires, only if a packet arrived in the last 5 s and no keyframe packet in the last 1 s.
+Jitter-buffer playout smoothing is not modelled: a frame renders the moment it decodes.
+
 ## What the report says
 
 For every `compare` pair and architecture, the subject and the baseline side by side, per group
 (`clean`, `impaired`) and phase (`all` and each netem phase), for: freezes per minute, freeze ms per
-minute (in the `outage` phase, the freeze ms per outage instead: the freeze booked from the outage's
+minute (and, report only, the arrival freezes and arrival freeze ms per minute where the logs have them; in the `outage` phase, the freeze ms per outage instead: the freeze booked from the outage's
 start to one sample after its recovery began, so the sampling clock cannot decide it; the `recover` phase
 leaves that span out), the video frames per second (higher is better; not in the `outage` phase, which has too few intervals for a rate), audio gap %, residual loss % (after retransmission, from unique packets; both are only shown in the `outage` phase, where `recover` judges them), duplicate %, stall
 count and longest stall, recovery after an outage (median, p90, tracks that never recovered), SFU-closed

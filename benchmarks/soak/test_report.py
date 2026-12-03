@@ -29,9 +29,10 @@ def event(impl, t, who, what, detail="", group="impaired", **more):
 
 
 def track(impl, rid, group, end, flowing=lambda t: True, start=0, media="video", bytes_per_s=0, freezes=lambda t: 0,
-          arch="x86_64", frames_of=lambda t: 150, freeze_ms=lambda t: 0):
+          arch="x86_64", frames_of=lambda t: 150, freeze_ms=lambda t: 0, arrival=None):
     """recv rows every 5 s from start to end; counters grow while `flowing(t)` (`frames_of(t)` a step);
-    `freezes` and `freeze_ms` give the cumulative counters."""
+    `freezes` and `freeze_ms` give the cumulative counters; `arrival` gives the cumulative arrival
+    freezes (the rows of the rtcd harness have none)."""
     rows, frames, packets, nbytes = [], 0, 0, 0
     t = start
     while t <= end:
@@ -43,6 +44,8 @@ def track(impl, rid, group, end, flowing=lambda t: True, start=0, media="video",
                      "group": group, "frames": frames, "freezes": freezes(t), "freeze_ms": freeze_ms(t), "packets": packets,
                      "lost": 0, "nack": 0, "pli": 0, "jitter_ms": 1.0, "rtt_ms": None, "audio_gap_ms": 0,
                      "bytes": nbytes, "duplicates": 0, "stalled": False})
+        if arrival is not None:
+            rows[-1].update(arrival_frames=frames, arrival_freezes=arrival(t), arrival_freeze_ms=arrival(t) * 400)
         t += STEP
     return rows
 
@@ -146,6 +149,24 @@ def lone_track(impl, start, **kw):
 def lerp(t, t0, t1, total):
     """A counter that grows evenly from 0 at t0 to `total` at t1."""
     return total * min(max(t - t0, 0.0), t1 - t0) / (t1 - t0)
+
+
+class ArrivalFreezes(Fixture):
+    def metrics(self, **kw):
+        _, _, ents, _ = run_report(lone_track("rtcd-rs", 3.9, **kw), lone_track("rtcd-go", 3.9))
+        e = next(e for e in ents if e.impl == "rtcd-rs")
+        return report.scope_metrics([e], "impaired", None, dict(report.DEFAULTS))
+
+    def test_the_arrival_rows_are_counted_apart_from_the_rendered_freezes(self):
+        m = self.metrics(arrival=lambda t: int(t // 30))
+        self.assertGreater(m["arrival_freezes"], 0)
+        self.assertGreater(m["arrival_freeze_ms"], 0)
+        self.assertEqual(m["freezes"], 0)
+
+    def test_a_log_without_arrival_fields_reads_as_not_available(self):
+        m = self.metrics()
+        self.assertIsNone(m["arrival_freezes"])
+        self.assertIsNone(m["arrival_freeze_ms"])
 
 
 class OutageEpisode(Fixture):

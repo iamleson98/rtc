@@ -75,6 +75,7 @@ DEFAULTS = {
 METRICS = [
     ("freeze_rate", "Freezes / min (video)", 2, "rate", 0.5),
     ("freeze_ms", "Freeze ms / min (video)", 0, "rate", 300),
+    ("arrival_freeze_ms", "Arrival freeze ms / min (video)", 0, None, 0),
     ("outage_freeze_ms", "Freeze ms per outage (video)", 0, "count", 1000),
     ("video_fps", "Video frames / s (mean, higher is better)", 1, "higher", 1.0),
     ("audio_gap", "Audio gap %", 2, "rate", 0.5),
@@ -105,6 +106,7 @@ METRICS = [
     ("rx_mbps", "Receive Mbit/s per participant (mean)", 2, None, 0),
     ("rx_max", "Receive Mbit/s per participant (max)", 2, None, 0),
     ("freezes", "Freezes (count)", 0, None, 0),
+    ("arrival_freezes", "Arrival freezes (count)", 0, None, 0),
 ]
 SFU_METRICS = [
     ("cpu", "SFU CPU % of a core (mean)", 1, "rate", 5),
@@ -125,7 +127,7 @@ SLACK = {k: s for k, _, _, _, s in METRICS + SFU_METRICS}
 PHASES = ["clean", "loss", "loss10", "loss20", "loss30", "burst", "bw", "outage", "recover"]
 SAMPLE_S = 5
 RECOVER_SETTLE_S = 15  # the start of `recover` is the outage's own aftermath, not steady state
-COUNTERS = ("frames", "freezes", "freeze_ms", "packets", "lost", "nack", "pli", "audio_gap_ms", "bytes",
+COUNTERS = ("frames", "freezes", "freeze_ms", "arrival_freezes", "arrival_freeze_ms", "packets", "lost", "nack", "pli", "audio_gap_ms", "bytes",
             "duplicates", "concealed_samples", "concealment_events", "fec_packets")
 AUDIO_HZ = 48000  # what Chrome's concealed samples are counted against
 CLIENT = "client:"  # the id prefix of a client container's `proc` rows
@@ -273,6 +275,7 @@ class Series:
                 iv[k] = d
             iv["delay_p50"], iv["delay_p95"] = b.get("delay_p50_ms"), b.get("delay_p95_ms")
             iv["conc"] = "concealed_samples" in b
+            iv["arrival"] = "arrival_freezes" in b  # the rtcd harness writes no arrival counts: n/a
             iv["phase"] = self.run.phase_at(self.group, b["t"])[0]
             iv["clean"] = self.run.cleanish(self.group, a["t"]) and self.run.cleanish(self.group, b["t"])
             self.ivs.append(iv)
@@ -714,6 +717,7 @@ def scope_metrics(ents, group, phase, rules, drop=None):
         base_pred = pred
         pred = lambda i: base_pred(i) and id(i) not in restarted
     ivs = [i for s in sers for i in s.ivs if pred(i)]
+    pred_arrival = lambda i: pred(i) and i["arrival"]
     packets = sum(i["packets"] for i in ivs)
     dup = sum(i["duplicates"] for i in ivs)
     lost = sum(i["lost"] for i in ivs)
@@ -727,6 +731,8 @@ def scope_metrics(ents, group, phase, rules, drop=None):
         "loss": 100.0 * lost / (unique + lost) if unique + lost > 0 else None,
         "dup": 100.0 * dup / packets if packets else None,
         "freezes": sum(i["freezes"] for i in ivs) if ivs else None,
+        "arrival_freeze_ms": per_track_rate(sers, "arrival_freeze_ms", 60, pred_arrival, "video"),
+        "arrival_freezes": sum(i["arrival_freezes"] for i in ivs if i["arrival"]) if any(i["arrival"] for i in ivs) else None,
     }
     m.update(delay_metrics(sers, pred))
     secs = [x for e in ents for _, _, v in restart_recovery(e, rules, group) for x in v] if phase is None else []
@@ -734,14 +740,15 @@ def scope_metrics(ents, group, phase, rules, drop=None):
     if phase == "outage":
         # An outage is a few samples long, so a rate per minute would be decided by where the sampling
         # clock falls: score the freeze per episode instead.
-        m["freeze_rate"] = m["freeze_ms"] = m["video_fps"] = None
+        m["freeze_rate"] = m["freeze_ms"] = m["arrival_freeze_ms"] = m["video_fps"] = None
         m["outage_freeze_ms"] = mean(outage_freezes(sers, group, keep))
     if phase == "recover":
         # The tail of the outage's own freeze is booked in the first interval after it.
         spans = {id(s): outage_spans(s.run, group) for s in sers}
         after = lambda s: (lambda i: pred(i) and not in_span(i, spans[id(s)]))
-        for key, field, scale in (("freeze_rate", "freezes", 60), ("freeze_ms", "freeze_ms", 60)):
-            rates = [r for s in sers if (r := per_track_rate([s], field, scale, after(s), "video")) is not None]
+        for key, field, scale, arrival in (("freeze_rate", "freezes", 60, False), ("freeze_ms", "freeze_ms", 60, False),
+                                           ("arrival_freeze_ms", "arrival_freeze_ms", 60, True)):
+            rates = [r for s in sers if (r := per_track_rate([s], field, scale, lambda i, p=after(s): p(i) and (i["arrival"] or not arrival), "video")) is not None]
             m[key] = mean(rates)
     rates = rx_rates(sers, pred)
     m["rx_mbps"], m["rx_max"] = mean(rates), max(rates, default=None)
