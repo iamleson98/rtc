@@ -4,6 +4,7 @@
 
 mod abuse;
 mod heap;
+mod render;
 mod stats;
 
 use bytes::{Bytes, BytesMut};
@@ -678,6 +679,11 @@ fn run(log: &mut Logger, a: &Args) -> Result<(), Box<dyn std::error::Error>> {
         while let Some(TaggedRTCMessage { message, .. }) = pc.poll_read() {
             state.on_message(log, message);
         }
+        for (rid, r) in state.recv.iter_mut() {
+            if r.on_tick(now) {
+                state.pli_wanted.push(*rid);
+            }
+        }
         for rid in std::mem::take(&mut state.pli_wanted) {
             if let Some(mut r) = pc.rtp_receiver(rid)
                 && let Some(media_ssrc) = r.track().ssrcs().last()
@@ -697,6 +703,14 @@ fn run(log: &mut Logger, a: &Args) -> Result<(), Box<dyn std::error::Error>> {
         }
 
         let mut deadline = now + Duration::from_millis(200);
+        if let Some(t) = state
+            .recv
+            .values()
+            .filter_map(RecvStats::next_deadline)
+            .min()
+        {
+            deadline = deadline.min(t);
+        }
         if state.connected {
             deadline = deadline.min(t_audio).min(t_video).min(t_data).min(t_report);
         }
@@ -825,6 +839,7 @@ impl Loop {
                         p.header.sequence_number,
                         p.header.timestamp,
                         p.header.marker,
+                        &p.payload,
                     )
                 {
                     self.pli_wanted.push(rid);

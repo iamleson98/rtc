@@ -219,13 +219,34 @@ func run(log *logger, role, addr, id string, dur time.Duration, patient bool, ab
 		statsMu.Lock()
 		stats[media] = rs
 		statsMu.Unlock()
+		requestKeyframe := func() {
+			_ = pc.WriteRTCP([]rtcp.Packet{&rtcp.PictureLossIndication{MediaSSRC: uint32(tr.SSRC())}})
+		}
+		done := make(chan struct{})
+		defer close(done)
+		if media == "video" {
+			go func() { // the decoder's timers run between packets too
+				t := time.NewTicker(renderTickEvery)
+				defer t.Stop()
+				for {
+					select {
+					case <-done:
+						return
+					case now := <-t.C:
+						if rs.onTick(now) {
+							requestKeyframe()
+						}
+					}
+				}
+			}()
+		}
 		for {
 			p, _, err := tr.ReadRTP()
 			if err != nil {
 				return
 			}
-			if rs.onPacket(time.Now(), p.SequenceNumber, p.Timestamp, p.Marker) {
-				_ = pc.WriteRTCP([]rtcp.Packet{&rtcp.PictureLossIndication{MediaSSRC: uint32(tr.SSRC())}})
+			if rs.onPacket(time.Now(), p.SequenceNumber, p.Timestamp, p.Marker, p.Payload) {
+				requestKeyframe()
 			}
 		}
 	})

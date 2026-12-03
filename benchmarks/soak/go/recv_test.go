@@ -7,7 +7,7 @@ import (
 
 // freezesOf feeds one frame per gap (ms) and returns the freezes counted.
 func freezesOf(gaps ...int) uint64 {
-	r := newRecvStats(nil, "video", 90000)
+	r := &freezeTrack{}
 	now := time.Unix(0, 0)
 	r.frameDone(now)
 	for _, g := range gaps {

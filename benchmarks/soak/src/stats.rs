@@ -1,10 +1,11 @@
 //! JSONL logging, per-track receive statistics and process sampling, all in the schema of
 //! `../README.md`. Mirrors `../go/{log,recv,proc}.go`; keep the two in step.
 
+use crate::render::Render;
 use serde_json::{Map, Value, json};
 use std::fs::{File, OpenOptions};
 use std::io::Write;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 const FREEZE_WINDOW: usize = 30;
 const AUDIO_GAP_MS: f64 = 60.0;
@@ -122,7 +123,75 @@ pub fn percentile(xs: &[f64], p: f64) -> Value {
     json!(round1(s[i]))
 }
 
-/// Cumulative counters of one received track (README.md, kind `recv`).
+/// The freeze test over a series of frames (webrtc-stats `freezeCount` as Chrome applies it,
+/// video/video_quality_observer2.cc, `OnRenderedFrame`), and the freezes and frozen time it counts.
+#[derive(Default)]
+struct FreezeTrack {
+    freezes: u64,
+    freeze_ms: f64,
+    last_frame: Option<Instant>,
+    intervals: Vec<f64>,
+    open_added: f64,
+    open_freeze: bool,
+}
+
+impl FreezeTrack {
+    /// The gap joins the window of the last 30 frame intervals first, freeze gaps included, and
+    /// counts once that window holds five intervals and the gap is at least
+    /// max(3 x average, average + 150 ms), the average rounded down to a whole millisecond.
+    /// `go/recv.go` does the same.
+    fn is_freeze(&self, gap: f64) -> bool {
+        let earlier = &self.intervals[self.intervals.len().saturating_sub(FREEZE_WINDOW - 1)..];
+        let n = earlier.len() + 1;
+        if n < FREEZE_MIN_SAMPLES {
+            return false;
+        }
+        let avg = ((earlier.iter().sum::<f64>() + gap) / n as f64).floor();
+        gap >= (3.0 * avg).max(avg + FREEZE_MIN_EXTRA_MS)
+    }
+
+    /// Counts one frame; returns the interval it ended when that interval was a freeze.
+    fn frame_done(&mut self, now: Instant) -> Option<f64> {
+        let mut froze = None;
+        if let Some(prev) = self.last_frame {
+            let iv = now.duration_since(prev).as_secs_f64() * 1000.0;
+            if self.is_freeze(iv) {
+                froze = Some(iv);
+                if !self.open_freeze {
+                    self.freezes += 1;
+                }
+                self.freeze_ms += iv - self.open_added;
+            }
+            self.intervals.push(iv);
+            if self.intervals.len() > FREEZE_WINDOW {
+                self.intervals.remove(0);
+            }
+        }
+        self.open_added = 0.0;
+        self.open_freeze = false;
+        self.last_frame = Some(now);
+        froze
+    }
+
+    /// Closes the gap still open at `now`.
+    fn close_open(&mut self, now: Instant) {
+        if let Some(prev) = self.last_frame {
+            let o = now.duration_since(prev).as_secs_f64() * 1000.0;
+            if self.is_freeze(o) {
+                if !self.open_freeze {
+                    self.freezes += 1;
+                    self.open_freeze = true;
+                }
+                self.freeze_ms += o - self.open_added;
+                self.open_added = o;
+            }
+        }
+    }
+}
+
+/// Cumulative counters of one received track (README.md, kind `recv`). For video, `frames` and the
+/// freezes are rendered frames (`render.rs`); `arrival` counts a frame when its marker packet
+/// arrives, as the soak always did.
 pub struct RecvStats {
     pub media: &'static str,
     clock: f64, // RTP clock rate in kHz
@@ -134,17 +203,15 @@ pub struct RecvStats {
     ts_wraps: u32,
     packets: u64,
     frames: u64,
-    freezes: u64,
-    freeze_ms: f64,
+    arrival_frames: u64,
     audio_gap: f64,
     jitter_ticks: f64,
     last_arrival: Option<Instant>,
-    last_frame: Option<Instant>,
-    intervals: Vec<f64>,
-    open_added: f64,
-    open_freeze: bool,
+    rendered: FreezeTrack,
+    arrival: FreezeTrack,
+    audio_open_added: f64,
     stall_seen: bool,
-    last_pli: Option<Instant>,
+    render: Render,
 }
 
 impl RecvStats {
@@ -160,37 +227,20 @@ impl RecvStats {
             ts_wraps: 0,
             packets: 0,
             frames: 0,
-            freezes: 0,
-            freeze_ms: 0.0,
+            arrival_frames: 0,
             audio_gap: 0.0,
             jitter_ticks: 0.0,
             last_arrival: None,
-            last_frame: None,
-            intervals: Vec::new(),
-            open_added: 0.0,
-            open_freeze: false,
+            rendered: FreezeTrack::default(),
+            arrival: FreezeTrack::default(),
+            audio_open_added: 0.0,
             stall_seen: false,
-            last_pli: None,
+            render: Render::new(),
         }
     }
 
-    /// The freeze test of webrtc-stats `freezeCount` as Chrome applies it
-    /// (video/video_quality_observer2.cc, `OnRenderedFrame`): the gap joins the window of the last
-    /// 30 frame intervals first, freeze gaps included, and counts once that window holds five
-    /// intervals and the gap is at least max(3 x average, average + 150 ms), the average rounded
-    /// down to a whole millisecond. `go/recv.go` does the same.
-    fn is_freeze(&self, gap: f64) -> bool {
-        let earlier = &self.intervals[self.intervals.len().saturating_sub(FREEZE_WINDOW - 1)..];
-        let n = earlier.len() + 1;
-        if n < FREEZE_MIN_SAMPLES {
-            return false;
-        }
-        let avg = ((earlier.iter().sum::<f64>() + gap) / n as f64).floor();
-        gap >= (3.0 * avg).max(avg + FREEZE_MIN_EXTRA_MS)
-    }
-
-    /// Counts one received packet. Returns true when the track just came out of a freeze and a
-    /// keyframe should be requested (at most once a second), as a decoder would.
+    /// Counts one received packet. Returns true when a keyframe should be requested, as a decoder
+    /// would (`render.rs`).
     pub fn on_packet(
         &mut self,
         log: &mut Logger,
@@ -198,6 +248,7 @@ impl RecvStats {
         seq: u16,
         ts: u32,
         marker: bool,
+        payload: &[u8],
     ) -> bool {
         let mut pli = false;
         self.packets += 1;
@@ -244,21 +295,25 @@ impl RecvStats {
             if let Some(prev) = self.last_arrival {
                 let g = now.duration_since(prev).as_secs_f64() * 1000.0;
                 if g > AUDIO_GAP_MS {
-                    self.audio_gap += g - self.open_added;
+                    self.audio_gap += g - self.audio_open_added;
                 }
             }
-            self.open_added = 0.0;
-        } else if marker {
-            self.frames += 1;
-            if newest
-                && self.frame_done(now)
-                && self
-                    .last_pli
-                    .is_none_or(|t| now.duration_since(t) > Duration::from_secs(1))
-            {
-                self.last_pli = Some(now);
-                pli = true;
+            self.audio_open_added = 0.0;
+        } else {
+            if marker {
+                self.arrival_frames += 1;
+                if newest && let Some(ms) = self.arrival.frame_done(now) {
+                    log.event("freeze", &format!("arrival {}", ms as u64));
+                }
             }
+            let out = self.render.on_packet(now, seq, ts, marker, payload);
+            if out.rendered {
+                self.frames += 1;
+                if let Some(ms) = self.rendered.frame_done(now) {
+                    log.event("freeze", &format!("rendered {}", ms as u64));
+                }
+            }
+            pli = out.key_request;
         }
         if let Some(prev) = self.last_arrival
             && now.duration_since(prev).as_secs_f64() * 1000.0 > STALLED_AFTER_MS
@@ -269,26 +324,18 @@ impl RecvStats {
         pli
     }
 
-    fn frame_done(&mut self, now: Instant) -> bool {
-        let mut froze = false;
-        if let Some(prev) = self.last_frame {
-            let iv = now.duration_since(prev).as_secs_f64() * 1000.0;
-            if self.is_freeze(iv) {
-                froze = true;
-                if !self.open_freeze {
-                    self.freezes += 1;
-                }
-                self.freeze_ms += iv - self.open_added;
-            }
-            self.intervals.push(iv);
-            if self.intervals.len() > FREEZE_WINDOW {
-                self.intervals.remove(0);
-            }
+    /// The decoder's timers, called at least every 50 ms. True when a keyframe should be requested.
+    pub fn on_tick(&mut self, now: Instant) -> bool {
+        self.media == "video" && self.render.on_tick(now)
+    }
+
+    /// The next time `on_tick` has work, for video.
+    pub fn next_deadline(&self) -> Option<Instant> {
+        if self.media == "video" {
+            self.render.next_deadline()
+        } else {
+            None
         }
-        self.open_added = 0.0;
-        self.open_freeze = false;
-        self.last_frame = Some(now);
-        froze
     }
 
     /// Closes the gaps still open at `now` and returns the recv line fields.
@@ -298,22 +345,13 @@ impl RecvStats {
         {
             let o = now.duration_since(prev).as_secs_f64() * 1000.0;
             if o > AUDIO_GAP_MS {
-                self.audio_gap += o - self.open_added;
-                self.open_added = o;
+                self.audio_gap += o - self.audio_open_added;
+                self.audio_open_added = o;
             }
         }
-        if self.media == "video"
-            && let Some(prev) = self.last_frame
-        {
-            let o = now.duration_since(prev).as_secs_f64() * 1000.0;
-            if self.is_freeze(o) {
-                if !self.open_freeze {
-                    self.freezes += 1;
-                    self.open_freeze = true;
-                }
-                self.freeze_ms += o - self.open_added;
-                self.open_added = o;
-            }
+        if self.media == "video" {
+            self.rendered.close_open(now);
+            self.arrival.close_open(now);
         }
         let expected = (self.max_ext - self.base_ext) as u64 + 1;
         let lost = if self.started {
@@ -327,12 +365,18 @@ impl RecvStats {
             .is_some_and(|a| now.duration_since(a).as_secs_f64() * 1000.0 > STALLED_AFTER_MS);
         let stalled = self.started && (self.stall_seen || open_stall);
         self.stall_seen = false;
-        json!({
-            "media": self.media, "group": "impaired", "frames": self.frames, "freezes": self.freezes,
-            "freeze_ms": self.freeze_ms as i64, "packets": self.packets, "lost": lost, "nack": nack,
+        let mut v = json!({
+            "media": self.media, "group": "impaired", "frames": self.frames, "freezes": self.rendered.freezes,
+            "freeze_ms": self.rendered.freeze_ms as i64, "packets": self.packets, "lost": lost, "nack": nack,
             "pli": pli, "jitter_ms": round1(self.jitter_ticks / self.clock), "rtt_ms": rtt,
             "audio_gap_ms": self.audio_gap as i64, "stalled": stalled,
-        })
+        });
+        if self.media == "video" {
+            v["arrival_frames"] = json!(self.arrival_frames);
+            v["arrival_freezes"] = json!(self.arrival.freezes);
+            v["arrival_freeze_ms"] = json!(self.arrival.freeze_ms as i64);
+        }
+        v
     }
 }
 
@@ -460,10 +504,11 @@ mod thread_count_tests {
 #[cfg(test)]
 mod freeze_tests {
     use super::*;
+    use std::time::Duration;
 
     /// Feeds one frame per gap (ms) and returns the freezes counted.
     fn freezes_of(gaps: &[u64]) -> u64 {
-        let mut r = RecvStats::new("video", 90_000);
+        let mut r = FreezeTrack::default();
         let mut now = Instant::now();
         r.frame_done(now);
         for g in gaps {
@@ -502,5 +547,81 @@ mod freeze_tests {
         series.extend([33; 30]); // the slow intervals have left the window
         series.push(190); // 29 intervals of 33 and the gap: 190 >= 38 + 150; a longer window would not freeze
         assert_eq!(freezes_of(&series), 1);
+    }
+}
+
+#[cfg(test)]
+mod render_vectors {
+    use super::*;
+    use std::time::Duration;
+
+    /// The cases of `testdata/render_cases.json`, shared with `go/render_test.go`: packets and ticks in,
+    /// rendered frames, freezes, keyframe requests and the arrival counts out.
+    #[test]
+    fn shared_vectors() {
+        let cases: Value =
+            serde_json::from_str(include_str!("../testdata/render_cases.json")).unwrap();
+        let mut log = Logger::open("/dev/null", "test").unwrap();
+        for case in cases.as_array().unwrap() {
+            let name = case["name"].as_str().unwrap();
+            let mut r = RecvStats::new("video", 90_000);
+            let base = Instant::now();
+            let mut requests = Vec::new();
+            for s in case["steps"].as_array().unwrap() {
+                let t_ms = s["t_ms"].as_u64().unwrap();
+                let now = base + Duration::from_millis(t_ms);
+                let asked = if s["seq"].is_null() {
+                    r.on_tick(now)
+                } else {
+                    let payload: Vec<u8> = s["payload_hex"]
+                        .as_str()
+                        .unwrap()
+                        .as_bytes()
+                        .chunks(2)
+                        .map(|h| u8::from_str_radix(std::str::from_utf8(h).unwrap(), 16).unwrap())
+                        .collect();
+                    r.on_packet(
+                        &mut log,
+                        now,
+                        s["seq"].as_u64().unwrap() as u16,
+                        s["ts"].as_u64().unwrap() as u32,
+                        s["marker"].as_bool().unwrap(),
+                        &payload,
+                    )
+                };
+                if asked {
+                    requests.push(t_ms);
+                }
+            }
+            let e = &case["expect"];
+            assert_eq!(r.frames, e["frames"].as_u64().unwrap(), "{name}: frames");
+            assert_eq!(
+                r.rendered.freezes,
+                e["freezes"].as_u64().unwrap(),
+                "{name}: freezes"
+            );
+            assert_eq!(
+                r.rendered.freeze_ms.round() as u64,
+                e["freeze_ms"].as_u64().unwrap(),
+                "{name}: freeze_ms"
+            );
+            let want: Vec<u64> = e["key_requests"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_u64().unwrap())
+                .collect();
+            assert_eq!(requests, want, "{name}: keyframe requests");
+            assert_eq!(
+                r.arrival_frames,
+                e["arrival_frames"].as_u64().unwrap(),
+                "{name}: arrival_frames"
+            );
+            assert_eq!(
+                r.arrival.freezes,
+                e["arrival_freezes"].as_u64().unwrap(),
+                "{name}: arrival_freezes"
+            );
+        }
     }
 }
