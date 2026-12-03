@@ -1104,9 +1104,45 @@ impl MediaEngine {
     }
 
     pub(crate) fn get_codecs_by_kind(&self, typ: RtpCodecKind) -> Vec<RTCRtpCodecParameters> {
+        self.get_codecs_by_kind_for(typ, true)
+    }
+
+    /// Codecs of `typ` for a media section.
+    ///
+    /// After negotiation only the codecs the remote listed remain, which keeps payload types
+    /// consistent. A browser lists only what it can send, though, and some formats it can receive
+    /// it never sends (Chrome receives `flexfec-03` but cannot send it). JSEP lets a new m-section
+    /// of an offer list any supported codec, so with `offer` set a registered FlexFEC video codec
+    /// stays available when the remote did not list it, unless its payload type already means
+    /// something else in the bundle. An answer must not add a codec, so it passes `false` for what
+    /// it lists; matching the codecs an offer lists still uses the full set.
+    pub(crate) fn get_codecs_by_kind_for(
+        &self,
+        typ: RtpCodecKind,
+        offer: bool,
+    ) -> Vec<RTCRtpCodecParameters> {
         if typ == RtpCodecKind::Video {
             if self.negotiated_video {
-                self.negotiated_video_codecs.clone()
+                let mut codecs = self.negotiated_video_codecs.clone();
+                if offer {
+                    for codec in &self.video_codecs {
+                        let is_flexfec = codec
+                            .rtp_codec
+                            .mime_type
+                            .eq_ignore_ascii_case(MIME_TYPE_FLEX_FEC03);
+                        if is_flexfec
+                            && !codecs.iter().any(|c| {
+                                c.rtp_codec
+                                    .mime_type
+                                    .eq_ignore_ascii_case(&codec.rtp_codec.mime_type)
+                                    || c.payload_type == codec.payload_type
+                            })
+                        {
+                            codecs.push(codec.clone());
+                        }
+                    }
+                }
+                codecs
             } else {
                 self.video_codecs.clone()
             }

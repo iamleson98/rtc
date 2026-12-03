@@ -293,6 +293,7 @@ impl RTCPeerConnection {
                 .write_ssrc_attributes_for_simulcast,
             cryptex_at_session_level: self.configuration.rtp_header_encryption_policy.enabled(),
             is_answer: false,
+            is_offer: true,
         };
         RTCPeerConnection::populate_sdp(
             d,
@@ -465,6 +466,7 @@ impl RTCPeerConnection {
                 .write_ssrc_attributes_for_simulcast,
             cryptex_at_session_level,
             is_answer: true,
+            is_offer: include_unmatched,
         };
         RTCPeerConnection::populate_sdp(
             d,

@@ -278,8 +278,12 @@ impl RTCRtpTransceiverInternal {
     }
 
     /// Codecs returns list of supported codecs
-    pub(crate) fn get_codecs(&self, media_engine: &MediaEngine) -> Vec<RTCRtpCodecParameters> {
-        RTCRtpReceiverInternal::get_codecs(&self.preferred_codecs, self.kind(), media_engine)
+    pub(crate) fn get_codecs(
+        &self,
+        media_engine: &MediaEngine,
+        offer: bool,
+    ) -> Vec<RTCRtpCodecParameters> {
+        RTCRtpReceiverInternal::get_codecs(&self.preferred_codecs, self.kind(), media_engine, offer)
     }
 
     /// set_mid sets the RTPTransceiver's mid. If it was already set, will return an error.

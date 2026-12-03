@@ -123,8 +123,12 @@ impl RTCRtpReceiverInternal {
             let mut rtp_parameters = media_engine
                 .get_rtp_parameters_by_kind(self.kind(), RTCRtpTransceiverDirection::Recvonly);
 
-            rtp_parameters.codecs =
-                RTCRtpReceiverInternal::get_codecs(&self.receive_codecs, self.kind(), media_engine);
+            rtp_parameters.codecs = RTCRtpReceiverInternal::get_codecs(
+                &self.receive_codecs,
+                self.kind(),
+                media_engine,
+                true,
+            );
 
             self.last_returned_parameters = Some(RTCRtpReceiveParameters { rtp_parameters });
         }
@@ -225,10 +229,11 @@ impl RTCRtpReceiverInternal {
         codecs: &[RTCRtpCodecParameters],
         kind: RtpCodecKind,
         media_engine: &MediaEngine,
+        offer: bool,
     ) -> Vec<RTCRtpCodecParameters> {
-        let media_engine_codecs = media_engine.get_codecs_by_kind(kind);
+        let media_engine_codecs = media_engine.get_codecs_by_kind_for(kind, true);
         if codecs.is_empty() {
-            return media_engine_codecs;
+            return media_engine.get_codecs_by_kind_for(kind, offer);
         }
         let mut filtered_codecs = vec![];
         for codec in codecs {
@@ -244,7 +249,7 @@ impl RTCRtpReceiverInternal {
         // leaves them in place, and dropping them here would produce an offer no peer can act on:
         // an `a=ssrc-group:FEC-FR` naming a repair SSRC with no `a=rtpmap:<pt> flexfec-03/90000`
         // to give it a format, and likewise `a=ssrc-group:FID` with no `rtx` codec.
-        for codec in &media_engine_codecs {
+        for codec in &media_engine.get_codecs_by_kind_for(kind, offer) {
             if !is_repair_codec(&codec.rtp_codec)
                 || filtered_codecs
                     .iter()
