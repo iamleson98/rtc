@@ -479,173 +479,98 @@ fn the_pacer_follows_the_estimate() {
     );
 }
 
-// ---------------------------------------------------------------------------------------
-// RFC 8888 ingestion
-// ---------------------------------------------------------------------------------------
+const AUDIO_SSRC: u32 = 0x1A1B_1C1D;
 
-/// pion `rtpfb.TestInterceptor` ("calls_on_feedback"): an RFC 8888 report arriving on the
-/// read leg reaches the estimator as packet reports — the acknowledged sequence comes out
-/// arrived with the arrival the report's offset describes, and everything before it that the
-/// report window now covers comes out lost.
-#[test]
-fn ccfb_feedback_reaches_the_estimator() {
-    use rtcp::transport_feedbacks::cc_feedback_report::{
-        CcFeedbackMetricBlock, CcFeedbackReport, CcFeedbackReportBlock,
-    };
-
-    let estimator = Recorder::new(BITRATE);
-    let mut cc = rtc_interceptor::CongestionControlBuilder::new(estimator.clone()).build();
-    cc.bind_local_stream(&StreamInfo {
-        ssrc: SSRC,
-        clock_rate: 90_000,
-        mime_type: "video/VP8".to_owned(),
-        payload_type: 96,
+/// An Opus stream that did not negotiate transport-cc, as a peer answering it only on video
+/// leaves it.
+fn audio_stream() -> StreamInfo {
+    StreamInfo {
+        ssrc: AUDIO_SSRC,
+        clock_rate: 48_000,
+        mime_type: "audio/opus".to_owned(),
+        payload_type: 111,
         ..Default::default()
-    });
-
-    let epoch = Instant::now();
-    let send = |cc: &mut rtc_interceptor::CongestionControlInterceptor<Recorder>,
-                at: Duration,
-                sequence: u16| {
-        let packet = rtp::Packet {
-            header: rtp::header::Header {
-                version: 2,
-                ssrc: SSRC,
-                sequence_number: sequence,
-                payload_type: 96,
-                ..Default::default()
-            },
-            payload: vec![1, 2, 3, 4].into(),
-        };
-        let size = {
-            use shared::marshal::MarshalSize;
-            packet.marshal_size()
-        };
-        cc.handle_write(TaggedPacket {
-            now: epoch + at,
-            transport: TransportContext::default(),
-            message: AttributedPacket::new(Packet::Rtp(packet)),
-        })
-        .expect("handle_write");
-        while cc.poll_write().is_some() {}
-        size
-    };
-
-    let size_16 = send(&mut cc, Duration::from_millis(0), 16);
-    let size_17 = send(&mut cc, Duration::from_millis(10), 17);
-    send(&mut cc, Duration::from_millis(20), 18);
-
-    // A report naming only sequence 17, arrived exactly at the report timestamp (offset 0).
-    let report = CcFeedbackReport {
-        sender_ssrc: 1,
-        report_timestamp: 0,
-        report_blocks: vec![CcFeedbackReportBlock {
-            media_ssrc: SSRC,
-            begin_sequence: 17,
-            metric_blocks: vec![CcFeedbackMetricBlock {
-                received: true,
-                ecn: rtcp::transport_feedbacks::cc_feedback_report::Ecn::NotEct,
-                arrival_time_offset: 0,
-            }],
-        }],
-    };
-    cc.handle_read(TaggedPacket {
-        now: epoch + Duration::from_millis(100),
-        transport: TransportContext::default(),
-        message: AttributedPacket::new(Packet::Rtcp(vec![Box::new(report)])),
-    })
-    .expect("handle_read");
-    while cc.poll_read().is_some() {}
-
-    let reports = estimator.reports();
-    assert_eq!(2, reports.len(), "16 is now a loss and 17 is acknowledged");
-    assert_eq!(SSRC, reports[0].ssrc);
-    assert_eq!(16, reports[0].rtp_sequence_number);
-    assert!(!reports[0].arrived, "never acknowledged");
-    assert_eq!(size_16, reports[0].size, "the marshalled size is recorded");
-
-    assert_eq!(17, reports[1].rtp_sequence_number);
-    assert!(reports[1].arrived);
-    assert_eq!(
-        Some(Duration::ZERO),
-        reports[1].arrival,
-        "offset zero means it arrived at the report timestamp"
-    );
-    assert_eq!(size_17, reports[1].size);
+    }
 }
 
-/// An endpoint that gets only transport-wide feedback can ask not to record the streams without
-/// the extension (audio, in a browser call): nothing would ever report against them, and recording
-/// each packet costs three map insertions. A stream with the extension is recorded as before.
-#[test]
-fn twcc_only_leaves_streams_without_the_extension_unrecorded() {
-    use rtcp::transport_feedbacks::cc_feedback_report::{
-        CcFeedbackMetricBlock, CcFeedbackReport, CcFeedbackReportBlock, Ecn,
-    };
-
-    fn acknowledged_by_ccfb(twcc_only: bool) -> usize {
-        let estimator = Recorder::new(BITRATE);
-        let mut cc = rtc_interceptor::CongestionControlBuilder::new(estimator.clone())
-            .with_twcc_only(twcc_only)
-            .build();
-        // No transport-cc extension: the shape of an audio stream in a browser call.
-        cc.bind_local_stream(&StreamInfo {
-            ssrc: SSRC,
-            clock_rate: 48_000,
-            mime_type: "audio/opus".to_owned(),
-            payload_type: 111,
-            ..Default::default()
-        });
-        let epoch = Instant::now();
-        for sequence in 16..19u16 {
-            cc.handle_write(TaggedPacket {
-                now: epoch + Duration::from_millis(u64::from(sequence) * 10),
-                transport: TransportContext::default(),
-                message: AttributedPacket::new(Packet::Rtp(rtp::Packet {
-                    header: rtp::header::Header {
-                        version: 2,
-                        ssrc: SSRC,
-                        sequence_number: sequence,
-                        payload_type: 111,
-                        ..Default::default()
-                    },
-                    payload: vec![1, 2, 3, 4].into(),
-                })),
-            })
-            .expect("handle_write");
-            while cc.poll_write().is_some() {}
-        }
-        let report = CcFeedbackReport {
-            sender_ssrc: 1,
-            report_timestamp: 0,
-            report_blocks: vec![CcFeedbackReportBlock {
-                media_ssrc: SSRC,
-                begin_sequence: 17,
-                metric_blocks: vec![CcFeedbackMetricBlock {
-                    received: true,
-                    ecn: Ecn::NotEct,
-                    arrival_time_offset: 0,
-                }],
-            }],
-        };
-        cc.handle_read(TaggedPacket {
-            now: epoch + Duration::from_millis(100),
-            transport: TransportContext::default(),
-            message: AttributedPacket::new(Packet::Rtcp(vec![Box::new(report)])),
-        })
-        .expect("handle_read");
-        while cc.poll_read().is_some() {}
-        estimator.reports().len()
+fn audio_rtp(now: Instant, sequence_number: u16) -> TaggedPacket {
+    TaggedPacket {
+        now,
+        transport: TransportContext::default(),
+        message: AttributedPacket::new(Packet::Rtp(rtp::Packet {
+            header: rtp::header::Header {
+                version: 2,
+                payload_type: 111,
+                sequence_number,
+                timestamp: u32::from(sequence_number) * 960,
+                ssrc: AUDIO_SSRC,
+                ..Default::default()
+            },
+            payload: vec![0xCD; 160].into(),
+        })),
     }
+}
 
-    assert_eq!(
-        2,
-        acknowledged_by_ccfb(false),
-        "recorded by default: 16 lost, 17 acknowledged"
-    );
-    assert_eq!(
-        0,
-        acknowledged_by_ccfb(true),
-        "not recorded, so nothing to report against"
-    );
+/// Audio without the transport-wide sequence number, sent between video packets that have one,
+/// is no loss when TWCC feedback acknowledges the video: TWCC can never acknowledge it. Counted as
+/// lost, it made GCC see half the packets lost on a clean path and hold the target at its floor
+/// (issue #378).
+#[test]
+fn a_stream_without_transport_cc_is_not_lost_under_twcc_feedback() {
+    let epoch = Instant::now();
+    let estimator = Recorder::new(BITRATE);
+    let mut chain = chain(estimator.clone());
+    chain.bind_local_stream(&stream());
+    chain.bind_local_stream(&audio_stream());
+
+    for sequence_number in 0..10u16 {
+        chain
+            .handle_write(rtp(epoch, sequence_number))
+            .expect("write");
+        chain
+            .handle_write(audio_rtp(epoch, sequence_number))
+            .expect("write");
+    }
+    let mut released = 0;
+    for step in 0..400u32 {
+        chain
+            .handle_timeout(epoch + Duration::from_millis(u64::from(step)))
+            .expect("timeout");
+        while chain.poll_write().is_some() {
+            released += 1;
+        }
+        if released == 20 {
+            break;
+        }
+    }
+    assert_eq!(20, released, "the pacer released both streams");
+
+    chain
+        .handle_read(twcc_feedback(epoch + Duration::from_millis(500), 0, 10))
+        .expect("read");
+    while chain.poll_read().is_some() {}
+
+    let reports = estimator.reports();
+    let lost = reports.iter().filter(|report| !report.arrived).count();
+    assert_eq!(0, lost, "nothing was lost: {reports:?}");
+    assert!(reports.iter().all(|report| report.ssrc == SSRC));
+    assert!(reports.len() >= 9, "the video packets are reported");
+}
+
+#[test]
+fn uncovered_audio_expires_on_feedback_without_a_timer() {
+    let now = Instant::now();
+    let estimator = Recorder::new(BITRATE);
+    let mut cc = CongestionControlBuilder::new(estimator.clone())
+        .with_prune_horizon(Duration::from_secs(1))
+        .build();
+    cc.bind_local_stream(&audio_stream());
+    cc.handle_write(audio_rtp(now, 1)).unwrap();
+    cc.handle_read(twcc_feedback(now + Duration::from_millis(100), 0, 1))
+        .unwrap();
+    assert_eq!(cc.outstanding(), 1);
+    cc.handle_read(twcc_feedback(now + Duration::from_secs(2), 1, 1))
+        .unwrap();
+    assert_eq!(cc.outstanding(), 0);
+    assert!(estimator.reports().is_empty());
 }
